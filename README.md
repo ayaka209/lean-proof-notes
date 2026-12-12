@@ -66,6 +66,6 @@ We used 26 Lean declarations from [OpenAI's math repository](https://github.com/
 
 ## License
 
-The compiler is available under [MIT](LICENSE). See [third-party notices](THIRD_PARTY.md) for the Mathlib excerpt and upstream material.
+The compiler, documentation (including this README), and original examples are licensed under the [MIT License](LICENSE).
 
-© 2026 ayaka209. This README is licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+Third-party material retains its own licensing terms. See [third-party notices](THIRD_PARTY.md).

@@ -1,6 +1,6 @@
 /-
 Copyright (c) 2019 Neil Strickland. All rights reserved.
-Released under Apache 2.0 license as described in the file LICENSE-APACHE.
+Released under Apache 2.0 license as described in the file ../../LICENSES/Apache-2.0.txt.
 Authors: Neil Strickland
 -/
 -- Adapted from Mathlib/Algebra/Order/Ring/GeomSum.lean at cdb08df.
