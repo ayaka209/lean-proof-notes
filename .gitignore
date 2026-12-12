@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.lake/
+/mathlib4/
+/build/
+/examples/standalone/lake-manifest.json

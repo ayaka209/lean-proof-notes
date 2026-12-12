@@ -1,0 +1,6 @@
+{
+  "EuclideanGeometry.angle": {"style": "prefix", "arity": 3, "symbol": "\\angle"},
+  "InnerProductGeometry.angle": {"style": "function", "arity": 2, "symbol": "\\angle"},
+  "VSub.vsub": {"style": "infix", "arity": 2, "symbol": "-"},
+  "dotProduct": {"style": "infix", "arity": 2, "symbol": "\\cdot"}
+}

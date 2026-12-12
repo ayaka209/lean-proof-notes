@@ -1,0 +1,6 @@
+name = "source-text"
+defaultTargets = ["SourceText"]
+
+[[lean_lib]]
+name = "SourceText"
+roots = ["SourceText.Basic"]
