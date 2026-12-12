@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Follow checked project theorem calls across files with `--follow-project`. Compare the default full proof with optional compact output and replay the saved proof offline.
+
+- Add `--github` for GitHub-compatible display math and regenerate all six example groups.
+- Credit the OpenAI Lean sources used during development and regression testing.
+
 ## v0.1.0-alpha
 
 First public research preview of Lean Proof Reader.

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 EX = ROOT / "examples"
 PAIR = EX / "paired-proofs"
 CLI = [sys.executable, "-X", "utf8", str(ROOT / "tools/compile_proof.py")]
-STRICT = ["--strict-notation"]
+STRICT = ["--strict-notation", "--github"]
 COMPACT = [*STRICT, "--proof-detail", "compact"]
 
 
@@ -28,11 +28,34 @@ def same(path, reference):
 
 
 def offline(tmp):
+    sys.path.insert(0, str(ROOT / "tools"))
+    from compile_proof import github_math
+    sample = ("Example\n$$\n" + r"\begin{cases}\operatorname{test\,map}(x) & x\in\{a\} \\"
+              + "\n" + r"0 & \text{otherwise}\end{cases}" + "\n$$\n")
+    fenced = github_math(sample)
+    assert fenced.count("\n") == sample.count("\n")
+    assert r"\mathop{\mathrm{test\,map}}\nolimits(x)" in fenced
+    assert r"\{a\}" + "\n" + r"\\ 0" in fenced
+    assert fenced.startswith("Example\n```math\n") and fenced.endswith("\n```\n")
+    assert github_math(fenced) == fenced
+    project = EX / "standalone"
+    saved = project / "Trail.json"
+    for mode, name in [(STRICT, "compare.md"), (COMPACT, "compare-compact.md")]:
+        run(saved, *mode, "--evidence", tmp / "links.json", "-o", tmp / name)
+        same(tmp / name, project / name)
+        links = json.loads((tmp / "links.json").read_bytes())
+        assert len(links["calls"]) == 3 and len(links["theorems"]) == 3
+    print("Reproduced both cross-file views offline.", flush=True)
     source = PAIR / "PairedProofs.json"
     output, evidence = tmp / "proof.md", tmp / "proof.json"
     run(source, *COMPACT, "--evidence", evidence, "-o", output)
     same(output, PAIR / "proof.md")
     doc = json.loads(evidence.read_bytes())
+    plain = tmp / "plain.md"
+    run(source, "--strict-notation", "--proof-detail", "compact",
+        "--evidence", tmp / "plain.json", "-o", plain)
+    assert plain.read_text(encoding="utf-8").startswith("**Theorem 1**\n\n$$\n")
+    assert doc == json.loads((tmp / "plain.json").read_bytes())
     assert len(doc["theorems"]) == 2
     assert "F1.1" in output.read_text(encoding="utf-8")
     theorem = "PairedProofs.gcdByDivisibility"

@@ -1,24 +1,24 @@
 **Theorem 1**
 
-$$
+```math
 X\text{ is a topological space},\quad x\in X
-$$
+```
 
-$$
-\operatorname{continuous}\left(\operatorname{fixed\,map}\left(x\right)\right)
-$$
+```math
+\mathop{\mathrm{continuous}}\nolimits\left(\mathop{\mathrm{fixed\,map}}\nolimits\left(x\right)\right)
+```
 
-$$
-\text{where }\operatorname{fixed\,map}\left(x\right) = \left(x_{1}\mapsto x\right)
-$$
+```math
+\text{where }\mathop{\mathrm{fixed\,map}}\nolimits\left(x\right) = \left(x_{1}\mapsto x\right)
+```
 
 **Proof**
 
 Apply [L1] with
 
-$$
-\mathit{self} = \operatorname{fixed\,map}\left(x\right)
-$$
+```math
+\mathit{self} = \mathop{\mathrm{fixed\,map}}\nolimits\left(x\right)
+```
 
 This gives the conclusion.
 
@@ -28,40 +28,40 @@ For the construction, see [C1].
 
 **[L1]**
 
-$$
+```math
 \begin{gathered}
-X\text{ is a topological space},\quad Y\text{ is a topological space}, \\
-\mathit{self}\in C\left(\left(X,Y\right)\right)
+X\text{ is a topological space},\quad Y\text{ is a topological space},
+\\ \mathit{self}\in C\left(\left(X,Y\right)\right)
 \end{gathered}
-$$
+```
 
-$$
-\operatorname{continuous}\left(\mathit{self}\right)
-$$
+```math
+\mathop{\mathrm{continuous}}\nolimits\left(\mathit{self}\right)
+```
 
 Lean source · `Mathlib.Topology.ContinuousMap.Defs`, line 36.
 
 **Theorem 2**
 
-$$
+```math
 1\in M\text{ is distinguished}
-$$
+```
 
-$$
-\left(\operatorname{unit\,map}\left(M\right)\right)\left(1\right) = 1
-$$
+```math
+\left(\mathop{\mathrm{unit\,map}}\nolimits\left(M\right)\right)\left(1\right) = 1
+```
 
-$$
-\text{where }\operatorname{unit\,map}\left(M\right) = \left(x\mapsto 1\right)
-$$
+```math
+\text{where }\mathop{\mathrm{unit\,map}}\nolimits\left(M\right) = \left(x\mapsto 1\right)
+```
 
 **Proof**
 
 Apply [L2] with
 
-$$
-\mathit{self} = \operatorname{unit\,map}\left(M\right)
-$$
+```math
+\mathit{self} = \mathop{\mathrm{unit\,map}}\nolimits\left(M\right)
+```
 
 This gives the conclusion.
 
@@ -71,108 +71,108 @@ For the construction, see [C2].
 
 **[L2]** The proposition that the function preserves 1
 
-$$
+```math
 \begin{gathered}
-1\in M\text{ is distinguished},\quad 1\in N\text{ is distinguished}, \\
-\mathit{self}\in \mathsf f_{2}\left(M,N\right)
+1\in M\text{ is distinguished},\quad 1\in N\text{ is distinguished},
+\\ \mathit{self}\in \mathsf f_{2}\left(M,N\right)
 \end{gathered}
-$$
+```
 
-$$
+```math
 \mathit{self}\left(1\right) = 1
-$$
+```
 
 Lean source · `Mathlib.Algebra.Group.Hom.Defs`, line 182.
 
 **Notation**
 
-$$
+```math
 \mathsf f_{2}
-$$
+```
 
 [Library definition](https://leanprover-community.github.io/mathlib4_docs/Mathlib/Algebra/Group/Hom/Defs.html#OneHom)
 
-$$
+```math
 1\in M\text{ is distinguished},\quad 1\in N\text{ is distinguished}
-$$
+```
 
-$$
+```math
 \mathsf f_{2}\left(M,N\right)\colon \text{sets}
-$$
+```
 
 **Theorem 3**
 
-$$
+```math
 1\in M\text{ is distinguished}
-$$
+```
 
-$$
-\left(\operatorname{unit\,map}\left(M\right)\right)\left(1\right) = 1 \land \left(\operatorname{id}_{M}\right)\left(1\right) = 1
-$$
+```math
+\left(\mathop{\mathrm{unit\,map}}\nolimits\left(M\right)\right)\left(1\right) = 1 \land \left(\mathop{\mathrm{id}}\nolimits_{M}\right)\left(1\right) = 1
+```
 
 **Proof**
 
 Apply [L2] to
 
-$$
-\operatorname{unit\,map}\left(M\right)
-$$
+```math
+\mathop{\mathrm{unit\,map}}\nolimits\left(M\right)
+```
 
-$$
-\left(\operatorname{unit\,map}\left(M\right)\right)\left(1\right) = 1\qquad\text{[F3.1]}
-$$
+```math
+\left(\mathop{\mathrm{unit\,map}}\nolimits\left(M\right)\right)\left(1\right) = 1\qquad\text{[F3.1]}
+```
 
 For the construction, see [C2].
 
 Apply [L2] to
 
-$$
-\operatorname{id}_{M}
-$$
+```math
+\mathop{\mathrm{id}}\nolimits_{M}
+```
 
-$$
-\left(\operatorname{id}_{M}\right)\left(1\right) = 1\qquad\text{[F3.2]}
-$$
+```math
+\left(\mathop{\mathrm{id}}\nolimits_{M}\right)\left(1\right) = 1\qquad\text{[F3.2]}
+```
 
 For the construction, see [C3].
 
 By [L3], we obtain:
 
-$$
-\text{[F3.1]},\quad \text{[F3.2]}\quad\Longrightarrow\quad \left(\operatorname{unit\,map}\left(M\right)\right)\left(1\right) = 1 \land \left(\operatorname{id}_{M}\right)\left(1\right) = 1
-$$
+```math
+\text{[F3.1]},\quad \text{[F3.2]}\quad\Longrightarrow\quad \left(\mathop{\mathrm{unit\,map}}\nolimits\left(M\right)\right)\left(1\right) = 1 \land \left(\mathop{\mathrm{id}}\nolimits_{M}\right)\left(1\right) = 1
+```
 
 **Referenced results**
 
 **[L3]**
 
-$$
+```math
 a,b\colon \text{proposition}
-$$
+```
 
-$$
+```math
 a,\quad b\quad\Longrightarrow\quad a \land b
-$$
+```
 
 Lean source · `Init.Prelude`, line 653.
 
 **Construction [C1]**
 
-$$
+```math
 X\text{ is a topological space},\quad x\in X
-$$
+```
 
 For the object
 
-$$
-\operatorname{fixed\,map}\left(x\right)
-$$
+```math
+\mathop{\mathrm{fixed\,map}}\nolimits\left(x\right)
+```
 
 we verify
 
-$$
-\operatorname{continuous}\left(x_{1}\mapsto x\right)
-$$
+```math
+\mathop{\mathrm{continuous}}\nolimits\left(x_{1}\mapsto x\right)
+```
 
 **Proof**
 
@@ -182,39 +182,39 @@ By [L4], the conclusion follows.
 
 **[L4]**
 
-$$
+```math
 X\text{ is a topological space},\quad Y\text{ is a topological space},\quad y\in Y
-$$
+```
 
-$$
-\operatorname{continuous}\left(x\mapsto y\right)
-$$
+```math
+\mathop{\mathrm{continuous}}\nolimits\left(x\mapsto y\right)
+```
 
 Lean source · `Mathlib.Topology.Continuous`, line 163.
 
 **Construction [C2]**
 
-$$
+```math
 \text{set }M,\quad 1\in M\text{ is distinguished}
-$$
+```
 
 For the object
 
-$$
-\operatorname{unit\,map}\left(M\right)
-$$
+```math
+\mathop{\mathrm{unit\,map}}\nolimits\left(M\right)
+```
 
 we verify
 
-$$
-\left(\operatorname{unit\,map}\left(M\right)\right)\left(1\right) = 1
-$$
+```math
+\left(\mathop{\mathrm{unit\,map}}\nolimits\left(M\right)\right)\left(1\right) = 1
+```
 
 Substituting the defining data gives
 
-$$
+```math
 1 = 1
-$$
+```
 
 **Proof**
 
@@ -222,27 +222,27 @@ By reflexivity, the conclusion follows.
 
 **Construction [C3]**
 
-$$
+```math
 \text{set }M,\quad 1\in M\text{ is distinguished}
-$$
+```
 
 For the object
 
-$$
-\operatorname{id}_{M}
-$$
+```math
+\mathop{\mathrm{id}}\nolimits_{M}
+```
 
 we verify
 
-$$
-\left(\operatorname{id}_{M}\right)\left(1\right) = 1
-$$
+```math
+\left(\mathop{\mathrm{id}}\nolimits_{M}\right)\left(1\right) = 1
+```
 
 Substituting the defining data gives
 
-$$
+```math
 1 = 1
-$$
+```
 
 **Proof**
 

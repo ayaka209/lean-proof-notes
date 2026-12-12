@@ -1205,6 +1205,8 @@ partial def graphTerm (term : Expr) (path : String) (nodes : IO.Ref (Array Json)
           {inventory with signatures := inventory.signatures.insert n signature}
       let arity := binderArity info.type
       fields := ("callee", toJson n.toString) :: ("calleeArity", toJson arity) :: fields
+      if info.isTheorem then
+        fields := ("theoremTypeHash", toJson (toString (hash info.type))) :: fields
       if args.size > arity then
         let intermediate ← Meta.inferType (mkAppN head (args.extract 0 arity))
         if ← Meta.isProp intermediate then
@@ -1980,6 +1982,7 @@ def symbolDeclarations (env : Environment) (map : FileMap) (structureDocs : Bool
       ("name", toJson n.toString), ("display", toJson (privateToUserName n).toString),
       ("doc", toJson (← Lean.findSimpleDocString? env n)),
       ("source", ← declarationSource env env n),
+      ("theoremTypeHash", toJson (toString (hash thm.type))),
       ("start", toJson (map.ofPosition r.range.pos).byteIdx), ("end", toJson (map.ofPosition r.range.endPos).byteIdx),
       ("statement", toJson (← formula thm.type)), ("mathType", mathType), ("term", toJson proof),
       ("termStep", termStep),

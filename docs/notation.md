@@ -65,7 +65,7 @@ The renderer preserves standard visual forms from checked notation, including a 
 When a mathematical convention needs a choice, pass a UTF-8 JSON file with `--operator-layouts`. Keys are exact Lean declaration names. Each entry has a `style`, an `arity` for the visible operands, and a `symbol` containing one LaTeX command or literal symbol. The styles are `infix` for two operands, `superscript` for one, and `prefix` or `function` for any positive arity. Operands follow the order checked by Lean. If an entry does not match an application, layout uses its usual checked notation or a local symbol with a definition. [Example file](operator-layouts.json)
 
 ```sh
-python tools/compile_proof.py examples/paired-proofs/PairedProofs.json --operator-layouts docs/operator-layouts.json -o proof.md
+python tools/compile_proof.py examples/paired-proofs/PairedProofs.json --operator-layouts docs/operator-layouts.json --github -o proof.md
 ```
 
 ## Read the notation section
@@ -90,7 +90,7 @@ Pass a UTF-8 JSON file with `--type-names` to supply plain-text labels keyed by 
 ```
 
 ```sh
-python tools/compile_proof.py examples/paired-proofs/PairedProofs.json --type-names type-names.json -o proof.md
+python tools/compile_proof.py examples/paired-proofs/PairedProofs.json --type-names type-names.json --github -o proof.md
 ```
 
 A missing name gives a warning on standard error with the declaration name. With `--strict-notation`, the same diagnostic stops compilation before the manuscript is written.

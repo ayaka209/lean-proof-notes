@@ -3,4 +3,4 @@ defaultTargets = ["SourceText"]
 
 [[lean_lib]]
 name = "SourceText"
-roots = ["SourceText.Basic"]
+roots = ["SourceText.Basic", "SourceText.Bounds", "SourceText.Chain"]

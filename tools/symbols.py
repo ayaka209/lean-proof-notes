@@ -84,26 +84,42 @@ def load(path, module=None, project=None, *, structure_docs=False):
 
 
 def render(data, theorem=None, terms=False, trace=False, *, fold_simp=True, strict_notation=False,
-           evidence=None, compact=False, type_names=None, operator_layouts=None):
+           evidence=None, compact=False, type_names=None, operator_layouts=None, project_plan=None):
     from math_layout import (article, checked_notation, notation_audit, notation_book, operator_layout_book,
                              type_name_book, NotationAudit)
     from proof_expr import CheckedNotation
     from type_names import type_names_from_docs
-    mapping = build_map(data)
-    notation = data.get("notationInfo")
-    if strict_notation and notation is None and not (terms or trace):
-        raise ValueError("Strict layout needs a notation inventory. Extract a new record from the Lean source.")
-    checked = None if trace or terms else CheckedNotation(data.get("checkedNotation", {}))
-    docs = {name: entry.get("doc") for name, entry in (notation or {}).items()}
-    docs.update(data.get("notationOperatorDocs", {}))
-    type_labels = type_names_from_docs(docs, type_names)
-    rows = sorted(data["declarations"], key=lambda d: (d["start"], d["name"]))
-    by_name = {d["name"]: d for d in rows}
+    # An expression's printed text and its binder IDs only identify it within
+    # the module where it was elaborated. Never pool notation across modules.
+    contexts = {}
+
+    def context_for(ir):
+        if id(ir) not in contexts:
+            notation = ir.get("notationInfo")
+            if strict_notation and notation is None and not (terms or trace):
+                raise ValueError("Strict layout needs a notation inventory. Extract a new record from the Lean source.")
+            checked = None if trace or terms else CheckedNotation(ir.get("checkedNotation", {}))
+            docs = {name: entry.get("doc") for name, entry in (notation or {}).items()}
+            docs.update(ir.get("notationOperatorDocs", {}))
+            contexts[id(ir)] = (build_map(ir), notation, checked, type_names_from_docs(docs, type_names))
+        return contexts[id(ir)]
+
+    modules = ({ir["module"]: ir for ir in project_plan.values()}.values()
+               if project_plan else [data])
+    by_name = {r["name"]: r for ir in modules for r in ir["declarations"]
+               if not project_plan or project_plan.get(r["name"]) is ir}
+    rows = ([by_name[name] for name in project_plan] if project_plan else
+            sorted(data["declarations"], key=lambda d: (d["start"], d["name"])))
     numbers = {d["name"]: i for i, d in enumerate(rows, 1)}
-    fields = dict(construction_fields(data)) if not (terms or trace) else {}
+    fields, field_modules = {}, {}
+    if not (terms or trace):
+        for ir in modules:
+            for key, field in construction_fields(ir):
+                fields[key] = field
+                field_modules[key] = ir
     requested = {}
     selected = set(by_name)
-    if theorem:
+    if theorem and not project_plan:
         roots = [d["name"] for d in rows if theorem in (d["name"], d["display"])]
         if not roots:
             for key in fields:
@@ -125,7 +141,9 @@ def render(data, theorem=None, terms=False, trace=False, *, fold_simp=True, stri
     theorem_line = 1
     proof_evidence = {}
     def manuscript_rows():
-        yield from (r for r in rows if r["name"] in selected)
+        for row in rows:
+            if row["name"] in selected:
+                yield row, project_plan[row["name"]] if project_plan else data
         # Rendering a proof can request an earlier construction. Only queue
         # fields reached from a displayed proof, once per declaration and slot.
         emitted = set()
@@ -136,11 +154,12 @@ def render(data, theorem=None, terms=False, trace=False, *, fold_simp=True, stri
             emitted.add(key)
             row = construction_row(key, fields[key], requested[key])
             numbers[row["name"]] = len(numbers) + 1
-            yield row
+            yield row, field_modules[key]
 
     construction_evidence = {}
-    for row in manuscript_rows():
-        check_premises(data, row)
+    for row, module_ir in manuscript_rows():
+        check_premises(module_ir, row)
+        mapping, notation, checked, type_labels = context_for(module_ir)
         if not (trace or terms):
             graph = row.get("premiseGraph", {})
             declarations = graph.get("declarations", {})
@@ -149,7 +168,7 @@ def render(data, theorem=None, terms=False, trace=False, *, fold_simp=True, stri
             }
             book = ReferenceBook(mapping, declarations, rules, published=published)
             book.construction_labels = requested
-            context = notation_book.set(SymbolBook(notation, structures=data.get("structureInfo"),
+            context = notation_book.set(SymbolBook(notation, structures=module_ir.get("structureInfo"),
                                                     published=published_notation if compact else None)
                                         if notation is not None else None)
             audit = NotationAudit()
@@ -159,7 +178,7 @@ def render(data, theorem=None, terms=False, trace=False, *, fold_simp=True, stri
             operator_layout_context = operator_layout_book.set(operator_layouts or {})
             construction = row.get("construction")
             needs_graph = construction or any(n.get("constructionUse") for n in graph.get("nodes", ()))
-            record = {"theoremLine": theorem_line} if evidence is not None or compact or needs_graph else None
+            record = {"theoremLine": theorem_line} if evidence is not None or compact or needs_graph or project_plan else None
             try:
                 events = list(proof_events(row)) if record is None else ()
                 # A construction can reference a theorem outside the selected
@@ -183,6 +202,9 @@ def render(data, theorem=None, terms=False, trace=False, *, fold_simp=True, stri
                 if construction:
                     construction_evidence[construction["label"]] = {**construction, **record}
                 else:
+                    if project_plan:
+                        record.update(number=numbers[row["name"]], source=row["source"],
+                                      sha256=module_ir["sha256"])
                     proof_evidence[row["name"]] = record
                 theorem_line += paper.count("\n") + 2
             leaks.extend(f"{row['display']} / {diagnostic}" for diagnostic in diagnostics)
@@ -240,6 +262,9 @@ def render(data, theorem=None, terms=False, trace=False, *, fold_simp=True, stri
         print("\n".join("warning: " + message for message in messages.splitlines()), file=sys.stderr)
     if evidence is not None:
         evidence.update(version=1, theorems=proof_evidence)
+        if project_plan:
+            project = data["projectProof"]
+            evidence.update(target=project["target"], calls=project["calls"])
         if construction_evidence:
             evidence["constructions"] = construction_evidence
     return "\n\n".join(blocks) + "\n"
