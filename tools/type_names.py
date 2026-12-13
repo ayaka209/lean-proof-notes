@@ -28,10 +28,15 @@ def documented_type_name(doc, declaration=None):
         head = match[1].split()[0]
         if head in (declaration, declaration.rsplit(".", 1)[-1]):
             return match[2]
+    # Relative clauses describe the property, not a noun ending in
+    # "which". Accept only plain wording with optional numeric literals.
+    if match := re.fullmatch(r"A type ?class for [a-zA-Z -]+ (?:which|that) are "
+                             r"([a-zA-Z -]+(?: \x60[0-9]+\x60)?)\.", lead, re.I):
+        return match[1].replace("\x60", "")
     for pattern in _TYPE_DESCRIPTIONS:
         if match := pattern.match(lead):
             label = match[1].strip()
-            if not re.search(r"\b(?:is|are)\b", label, re.IGNORECASE):
+            if not re.search(r"\b(?:is|are|which|that|whose)\b", label, re.IGNORECASE):
                 return label
     # A formal signature or an unfamiliar sentence leaves the name unresolved.
     return None

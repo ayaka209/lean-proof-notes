@@ -205,6 +205,8 @@ def render(data, theorem=None, terms=False, trace=False, *, fold_simp=True, stri
                     if project_plan:
                         record.update(number=numbers[row["name"]], source=row["source"],
                                       sha256=module_ir["sha256"])
+                    if expansion := row.get("statementExpansion"):
+                        record["statementExpansion"] = expansion
                     proof_evidence[row["name"]] = record
                 theorem_line += paper.count("\n") + 2
             leaks.extend(f"{row['display']} / {diagnostic}" for diagnostic in diagnostics)

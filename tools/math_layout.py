@@ -7,16 +7,18 @@ from contextvars import ContextVar
 from itertools import groupby
 
 from proof_expr import Expr, Unsupported, _checked_expression, parse
+from expression_graph import ProofExpressions, statement_roots
 from graph_proof import body_deductions
 from induction import checked_induction, project_induction
 from local_proof import check_block, split_proposition, step_premises
-from proof_optimization import share_deductions
+from proof_optimization import (calculation_chains, common_local_facts, mark_refutations, scalar_relation,
+                                share_deductions, shared_closed_facts)
 from proof_coverage import compound_arguments, compound_premises, coverage_gaps
 from notation import (BIG_OPERATORS, DELIMITERS, FUNCTIONS, FUNCTION_LAYOUT, IDENTIFIER, INFIX, LOGICAL,
                       POSTFIX, PREDICATES, SCALAR_STRUCTURES, SETS, STRUCTURE_BUNDLES, STRUCTURE_ELEMENTS,
                       STRUCTURE_PROPERTIES, STRUCTURE_RELATIONS, STRUCTURES, TYPE_ARROWS)
 from mathlib_labels import documented_function_families, documented_structures, short_doc, source_note, source_words
-from operator_layouts import checked_layout
+from operator_layouts import binder_symbol, checked_layout
 from type_names import documented_type_name
 
 
@@ -120,7 +122,7 @@ def atom(s, *, bound=False):
             if entry.get("functionCoercion"):
                 return _UNDERLYING_MAP
             if (entry["projection"] is not None and name not in book.source_names
-                    and name not in book.documented_roles):
+                    and name not in book.documented_roles and name not in book.symbols):
                 return r"\pi_{" + str(entry["projection"]) + "}"
             marker = book.marker(name, entry)
             if entry.get("eliminationRule"):
@@ -334,7 +336,92 @@ def type_result(entry):
     return signature["body"].partition(" ")[0] in {"Type", "Sort"}
 
 
+def binder_domain(name, domain, typ):
+    separator = r"\colon " if domain and domain.op in {"→", "Π"} else r"\in "
+    bound = name + (separator + typ if domain else "")
+    if domain and domain.op == "Type" and not domain.args:
+        bound = r"\text{set }" + name
+    elif domain and domain.op == "@" and len(domain.args) == 2 and (book := notation_book.get()):
+        # A structure used as a binder domain names the type of the
+        # variable. A sentence about its carrier cannot follow membership.
+        fn, carrier = domain.args
+        if not fn.args and fn.op not in book.locals:
+            key, entry = book.lookup(fn.op)
+            if entry and entry["class"] and type_result(entry) and (label := book.named_structures.get(key)):
+                bound = name + r"\colon " + named_type_application(label, (carrier,))
+    return bound
+
+
+def binding_expression(e):
+    # The variable is in scope only in the lambda body. Evaluate domains,
+    # filters, measures and other surrounding arguments in the outer context.
+    declaration, *parts = e.args
+    variable = parts[0].args[0].op
+    domain = next((part.args[0] for part in parts if part.op == "domain"), None)
+    typ = math_expr(domain, type_context=True) if domain else ""
+    marker = e.frame[0].strip("(").strip()
+    if marker == "{" and e.frame[-1].rstrip(") ") == "}" and e.frame[-2].lstrip(") ") in {"|", "//"}:
+        if [p.op for p in parts] not in (["binder", "body"], ["binder", "domain", "body"]):
+            raise Unsupported("unsupported set comprehension")
+        with scoped_notation(({"name": variable, "type": domain.op if domain else ""},)):
+            bound = atom(variable, bound=True) + (r"\in " + typ if domain else "")
+            return r"\bigl\{" + bound + r"\mid " + math_expr(parts[-1].args[0]) + r"\bigr\}"
+    symbol = binder_symbol(marker)
+    if not symbol or e.frame[-1].strip(") "):
+        raise Unsupported("unknown checked binder layout for " + declaration.op)
+    before, after = [], []
+    body = None
+    for part, token in zip(parts[1:], e.frame[1:]):
+        arg, = part.args
+        token = token.lstrip(") ")
+        if part.op == "domain":
+            if token != ":":
+                raise Unsupported("unknown binder domain separator")
+        elif part.op == "body":
+            if token not in {",", "=>", "⇒", "."}:
+                raise Unsupported("unknown binder body separator")
+            with scoped_notation(({"name": variable, "type": domain.op if domain else ""},)):
+                name = atom(variable, bound=True)
+                body = math_expr(arg)
+        else:
+            value = math_expr(arg)
+            (before if body is None else after).append((token, value))
+    if body is None:
+        raise Unsupported("missing checked binder body")
+    if marker[0] in "∫∮" and len(after) == 1 and after[0][0] == "∂":
+        if any(token != "in" for token, _ in before):
+            raise Unsupported("unknown integral restriction")
+        region = "_{" + ", ".join(v for _, v in before) + "}" if before else ""
+        return (symbol + region + r" \left(" + body + r"\right)\,\mathrm{d}"
+                + after[0][1] + r"\left(" + name + r"\right)")
+    if after:
+        raise Unsupported("unsupported operands after a binding expression")
+    bound = binder_domain(name, domain, typ)
+    for token, value in before:
+        if token == "∂" and marker[0] in "∀∃∄":
+            symbol += "_{" + value + "}"
+        elif re.fullmatch(r"[a-zA-Z]+", token):
+            bound += r"\;\text{" + token + r"}\;" + value
+        elif token in INFIX:
+            bound += " " + INFIX[token][1] + " " + value
+        else:
+            raise Unsupported("unknown binding operand separator")
+    if marker[0] in "∑∏⋃⋂":
+        return symbol + "_{" + bound + r"} \bigl(" + body + r"\bigr)"
+    return symbol + " " + bound + r",\quad \bigl(" + body + r"\bigr)"
+
+
 def math_expr(e, *, type_context=False):
+    if e.op == "single-law":
+        application, law = e.args
+        name = application.args[0].op
+        book = notation_book.get()
+        if (not book or name in book.source_names or name in book.documented_roles
+                or name in operator_layout_book.get() or name in type_name_book.get()):
+            return math_expr(application, type_context=type_context)
+        return math_expr(law, type_context=type_context)
+    if e.op == "checked-binder":
+        return binding_expression(e)
     if e.op in {"checked-operator", "checked-type"}:
         declaration, *operands = e.args
         name = declaration.op
@@ -420,6 +507,9 @@ def math_expr(e, *, type_context=False):
             # Preserve the application even when it reduces to a constant.
             return math_expr(args[0] if len(args) == 1 else Expr("@", tuple(args)),
                              type_context=type_context)
+        if (type_context and entry and name in book.descriptive and entry["signature"]["body"] == "Prop"
+                and len(args) == sum(b.get("explicit", False) for b in entry["signature"]["binders"])):
+            return book.marker(name, entry) + r"\left(" + ", ".join(map(math_expr, args)) + r"\right)"
         if type_context and entry and (label := type_name_book.get().get(name)):
             explicit = [b for b in entry["signature"]["binders"] if b.get("explicit")]
             if not any(proof_condition(arg) for arg in args) and len(explicit) == len(args):
@@ -440,6 +530,10 @@ def math_expr(e, *, type_context=False):
                 return (carrier + r"\text{ has " + label + "}" if kind == "property"
                         else has_structure(carrier, label))
         if entry and not entry["class"] and all(not proof_condition(arg) for arg in args):
+            if name in book.frames and len(args) == 2 and name not in operator_layout_book.get():
+                left, right = book.frames[name]
+                return (r"\left" + left + math_expr(args[0]) + ", " + math_expr(args[1])
+                        + r"\right" + right)
             explicit = [b for b in entry["signature"]["binders"] if b.get("explicit")]
             if len(explicit) == len(args) and (layout := operator_layout(name, args)):
                 return render_operator(layout, args)
@@ -678,7 +772,7 @@ def _tex(s, *, type_context):
         operators = notation.operators(s)
         if book:
             for op in operators:
-                if not op.type_application and not op.alternatives:
+                if not op.roles and not op.type_application and not op.alternatives:
                     book.operation_shapes.setdefault(op.declaration, op)
         if any(op.start == 0 and op.stop == len(s) for op in operators):
             return math_expr(arithmetic(s), type_context=type_context)
@@ -913,6 +1007,14 @@ def comparison_formula(s):
 
 def bound_formula_key(expr, scope=()):
     op, args = expr.op, expr.args
+    if op == "checked-binder":
+        head, binder, *parts = args
+        name, = binder.args
+        if binder.op != "binder" or name.args:
+            raise Unsupported("unrecognized checked binder")
+        return (op, head.op, expr.frame, tuple(
+            (part.op, bound_formula_key(part.args[0], (name.op, *scope) if part.op == "body" else scope))
+            for part in parts))
     if op in {"∀", "∃", "Π", "Σ", "Σ'", "lambda", *BIG_OPERATORS}:
         *binders, body = args
         bounds = []
@@ -1017,15 +1119,32 @@ def calc_lines(facts, conclusion, visible=None, inferences=None, book=None):
     return statements + lines
 
 
-def reference_labels(nums, book=None):
+def reference_labels(nums, book=None, *, calculation=False):
     ordered = sorted(n for n in nums if isinstance(n, int))
     names = sorted(n for n in nums if isinstance(n, str))
     labels = [str(n) for n in ordered]
     for name in names:
-        marker = book.marker(name) if book else None
+        marker = None
+        if book:
+            marker = book.marker(name, calculation=True) if calculation else book.marker(name)
         labels.append(marker or notation_leak(r"\texttt{" + name.replace("_", r"\_") + "}",
                                               "missing mathematical reference: " + name))
     return labels
+
+
+def compact_citations(labels):
+    """Group consecutive library numbers only in an unordered citation set."""
+    if len(labels) < 3 or not all(re.fullmatch(r"L[0-9]+", label) for label in labels):
+        return ", ".join(f"[{label}]" for label in labels)
+    numbers = sorted({int(label[1:]) for label in labels})
+    runs = []
+    for _, group in groupby(enumerate(numbers), lambda pair: pair[1] - pair[0]):
+        items = [n for _, n in group]
+        if len(items) >= 3:
+            runs.append(f"[L{items[0]}]–[L{items[-1]}]")
+        else:
+            runs.extend(f"[L{n}]" for n in items)
+    return ", ".join(runs)
 
 
 def references(nums, book=None):
@@ -1062,27 +1181,90 @@ def conclude_elimination(result, premises):
     return stated("This establishes", tex(result))
 
 
-def reference_section(book):
+def graph_formula(surface, tree, path, record):
+    try:
+        term = tree.expression(path, checked_notation.get())
+        if record.get("negation") and term.op == "=>":
+            term = Expr("¬", (term.args[0],))
+        rendered = math_expr(term)
+    except Unsupported as exc:
+        record.update(source="formula", reason=str(exc))
+        return tex(surface)
+    record["source"] = "dataGraph"
+    return rendered
+
+
+def reference_section(book, evidence=None, *, compact=False):
     if not book or not book.used:
         return []
     lines = []
+    groups, sources = {}, {}
+    indexed = ({book.used[n]: n for n in book.calculation_only - book.standalone if n in book.used}
+               if compact else {})
     for marker, entry in book.entries():
+        if marker in indexed and not entry.get("eliminationRule") and source_note(entry):
+            location = entry["source"]
+            sources.setdefault(location["module"], []).append((marker, location["line"]))
+            if evidence is not None:
+                evidence.setdefault("calculationReferences", {})[marker] = {
+                    "declaration": indexed[marker], "source": location, "signature": entry["body"],
+                    "binders": [{k: b[k] for k in ("name", "kind", "type")} for b in entry["binders"]]}
+            continue
         label = " " + entry["label"] if entry["label"] else ""
         heading = f"**[{marker}]**{label}"
         if entry.get("eliminationRule"):
             heading = notation_leak(heading, "unrecovered elimination rule")
-        lines.append(heading)
+        if not compact:
+            lines.append(heading)
         with scoped_notation(entry["binders"], fresh=True):
-            premises = [tex(b["type"]) for b in entry["binders"] if b["kind"] == "hyp"]
+            symbols = notation_book.get()
+            roots, tree = statement_roots(entry, entry["binders"], symbols.declarations if symbols else {},
+                                          reference=True)
+
+            def cited(binder=None):
+                surface = binder["type"] if binder else entry["body"]
+                key = binder.get("id") if binder else None
+                record = {"reference": marker, "role": "hypothesis" if binder else "conclusion"}
+                if evidence is not None:
+                    evidence.setdefault("referenceExpressions", []).append(record)
+                if key not in roots:
+                    record.update(source="formula", reason="no matching reference expression root")
+                    return tex(surface)
+                record["occurrence"] = roots[key]
+                return graph_formula(surface, tree, roots[key], record)
+
+            premises = [cited(b) for b in entry["binders"] if b["kind"] == "hyp"]
             context = conditions([b for b in entry["binders"] if b["kind"] != "hyp"])
-            if context:
+            if context and not compact:
                 lines.append(display_context(context))
-            result = tex(entry["body"])
+            result = cited()
         if premises:
             result = r",\quad ".join(premises) + r"\quad\Longrightarrow\quad " + result
-        lines.append(display(result))
-        if note := source_note(entry):
-            lines.append(note)
+        if compact:
+            groups.setdefault(tuple(context or ()), []).append((heading, result, entry))
+        else:
+            lines.append(display(result))
+            if note := source_note(entry):
+                lines.append(note)
+    for context, group in groups.items():
+        if context and len(group) > 1:
+            labels = [heading.split("[", 1)[1].split("]", 1)[0] for heading, _, _ in group]
+            lines.append("Common assumptions for " + compact_citations(labels))
+        if context:
+            lines.append(display_context(context))
+        for heading, result, entry in group:
+            if source_note(entry):
+                loc = entry["source"]
+                heading += f" · `{loc['module']}`, line {loc['line']}"
+            lines.extend([heading, display(result)])
+    if compact and book.calculation_groups:
+        lines.append("**Calculation details**")
+        for labels, marker in book.calculation_groups.items():
+            lines.append(f"**[{marker}]** " + compact_citations(labels))
+    if sources:
+        lines.append("**Calculation references by source line**")
+        for module, citations in sources.items():
+            lines.append(f"`{module}` · " + ", ".join(f"**[{label}]** {line}" for label, line in citations))
     return ["**Referenced results**", *lines] if lines else []
 
 
@@ -1281,6 +1463,10 @@ def _notation_section(visible, given, references, placements):
         provenance = len(lines)
         if definition:
             lines.append(f"[Library definition]({definition})")
+            if compact and (next_name in book.descriptive or next_name in book.symbols) and not operations:
+                # A descriptive operator already carries the role. Preserve
+                # its source without expanding implementation dependencies.
+                continue
             # Library structures and the symbols introduced only to read a
             # definition are explained at the cited declaration.
             if entry["class"] or next_name not in direct:
@@ -1458,7 +1644,8 @@ def tex_with_names(formula, aliases):
 
 
 def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, merges=None, binders=(),
-                       specializations=None, rewrite_chains=None, evidence_steps=None, theorem_number=None):
+                       specializations=None, rewrite_chains=None, evidence_steps=None, theorem_number=None,
+                       expression_source=None, expression_log=None, shared=None, move_before=None):
     lines = []
     case_counts = {}
     conversions = conversions or {}
@@ -1469,59 +1656,281 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
     assumptions = {f"root/a{i}": binder for i, binder in enumerate(
         (b for b in binders if b["kind"] in {"class", "hyp"}), 1)}
     displayed = {}
+    representatives, shared_sources, absorbed = shared or ({}, {}, set())
+    grouped = {}
 
-    def premise_terms(key, formulas, recent=()):
+    by_id = {s["id"]: s for s in (evidence_steps or {}).values()}
+
+    renamed = {}
+
+    def checked_term(key, formula, source=None):
+        entry = evidence_steps[key]
+        tree, path, _, _ = expression_source.resolve(source or entry["id"], formula, by_id, entry)
+        return tree.expression(path, checked_notation.get())
+
+    def same_checked_binders(key, actual, expected):
+        entry = evidence_steps[key]
+        if len(entry["premises"]) != 1 or entry["premises"][0]["formula"] != actual:
+            return False
+        parent = entry["premises"][0]["establishedBy"]
+        if parent not in displayed or not entry["graphOccurrences"]:
+            return False
+        origin = entry["graphOccurrences"][0]
+        if expression_source.expected.get(origin, (None,))[0] != expected:
+            return False
+        try:
+            left = checked_term(key, actual, parent)
+            right = checked_term(key, expected)
+            if bound_formula_key(left) != bound_formula_key(right):
+                return False
+        except Unsupported:
+            return False
+        renamed[entry["id"]] = parent
+        entry["renamingOf"] = parent
+        return True
+
+    def proof_tex(key, formula, source=None, *, premise=False, goal_binders=()):
+        if expression_source is None:
+            return tex(formula)
+        step = evidence_steps[key]["id"]
+        if not premise:
+            source = step
+        record = {"step": step, "role": "premise" if premise else "conclusion", "from": source}
+        if not premise and evidence_steps[key].get("refutation"):
+            record["negation"] = True
+        expression_log.append(record)
+        try:
+            tree, path, origin, index = expression_source.resolve(source, formula, by_id, evidence_steps[key])
+        except Unsupported as exc:
+            record.update(source="formula", reason=str(exc))
+            return tex(formula)
+        record["occurrence"] = origin or path
+        if index is not None:
+            record["expression"] = index
+            if path != "display/result":
+                record["subexpression"] = path
+        if goal_binders:
+            try:
+                statement = local_goal(tree.expression(path, checked_notation.get()), goal_binders)
+            except Unsupported:
+                statement = None
+            if statement:
+                record.update(source="dataGraph", role="goal")
+                return statement
+        return graph_formula(formula, tree, path, record)
+
+    def premise_terms(key, formulas, recent=(), *, plain=None, numbered=False):
         """Cite only prior visible conclusions with the checked premise's exact source."""
         if not evidence_steps:
             return list(map(tex, formulas))
         entry = evidence_steps[key]
         sources = {}
-        for premise in entry["premises"]:
+        for premise in entry.get("calculation", {}).get("inputs", entry["premises"]):
             sources.setdefault(premise["formula"], set()).add(premise["establishedBy"])
         resolved = []
         for formula in formulas:
             candidates = sources.get(formula, ())
             source = next(iter(candidates)) if len(candidates) == 1 else None
+            source = renamed.get(source, source)
+            source = shared_sources.get(source, source)
+            source = grouped.get(source, source)
             resolved.append(source if source in displayed else None)
         # A reference-only antecedent must cover the entire immediately preceding
         # run of required facts. No lookback across an intervening block.
-        short = (merges is not None and bool(resolved) and all(resolved)
-                 and len(set(resolved)) == len(resolved)
-                 and set(resolved) == set(recent[-len(resolved):]))
+        # Shared facts have their own numbered block. They do not
+        # interrupt the immediately preceding chain of local deductions.
+        local_run = [sid for sid in resolved if sid not in shared_sources]
+        short = (merges is not None and bool(local_run) and all(local_run)
+                 and len(set(local_run)) == len(local_run)
+                 and set(local_run) == set(recent[-len(local_run):]))
         values = []
+        used_groups = set()
         for formula, source in zip(formulas, resolved):
+            if source in grouped:
+                if source in used_groups:
+                    continue
+                used_groups.add(source)
             if source is None:
-                values.append(tex(formula))
+                candidates = sources.get(formula, ())
+                fact = next(iter(candidates)) if len(candidates) == 1 else None
+                values.append(proof_tex(key, formula, fact, premise=True))
                 continue
             marker = r"\text{[" + "\ue002" + source + "\ue003" + "]}"
-            values.append(marker if short else marker + r"\; " + tex(formula))
+            cite_only = short or numbered or source in shared_sources or "goalLabel" in by_id[source]
+            # A citation may point through a checked renaming. Render the
+            # premise from the original edge, which has its own binder names.
+            original, = sources[formula]
+            value = "" if cite_only else proof_tex(key, formula, original, premise=True)
+            if plain is not None:
+                plain.append(value)
+            values.append(marker if cite_only else marker + r"\; " + value)
             entry.setdefault("factReferences", []).append({
-                "establishedBy": source, "restated": not short})
+                "establishedBy": source, "restated": not cite_only})
         return values
 
-    def walk(items, case_path=(), *, local=False):
-        shown = set()
-        shown_text = set()
+    # Claims are numbered in manuscript order but become available only
+    # when the checked block (or its unique closing consumer) has finished.
+    goal_stack = []
+    goal_counts = Counter()
+
+    def local_goal(term, binders):
+        variables, assumptions = [], []
+        with scoped_notation(binders):
+            for binder in binders:
+                if binder["kind"] == "hyp":
+                    assumptions.append(math_expr(term.args[0]))
+                    term = term.args[1]
+                else:
+                    _, name, typ, body = term.args
+                    domain, = typ.args
+                    variables.append(binder_domain(atom(name.args[0].op, bound=True), domain,
+                                                   math_expr(domain, type_context=True)))
+                    term = body.args[0]
+            rows = []
+            if variables:
+                rows.append(r"\text{Fix }" + r",\quad ".join(variables))
+            if assumptions:
+                rows.append(r"\text{Assume }" + r",\quad ".join(assumptions))
+            rows.append(r"\text{Show }\;" + math_expr(term))
+            return r"\begin{gathered}" + r" \\ ".join(rows) + r"\end{gathered}"
+
+    def open_goal(key, result, binders, closing):
+        owner = evidence_steps[key]
+        target, formula = key, result
+        if closing and not closing[2]:
+            target, formula, _ = closing
+        entry = evidence_steps[target]
+        prefix = goal_stack[-1] if goal_stack else (f"G{theorem_number}" if theorem_number is not None else "G")
+        goal_counts[prefix] += 1
+        label = f"{prefix}.{goal_counts[prefix]}"
+        owner["goalBlock"] = {"label": label, "parent": goal_stack[-1] if goal_stack else None,
+                              "scope": owner["branches"][0], "establishedBy": entry["id"]}
+        entry["goalLabel"] = label
+        goal_stack.append(label)
+        # Only omit introductions when the printed telescope explicitly
+        # binds the same variables in order, including all hypotheses.
+        introduced = False
+        try:
+            term = checked_term(target, formula)
+            seen_hypothesis = False
+            for b in binders:
+                if b.get("value") is not None or (seen_hypothesis and b["kind"] != "hyp"):
+                    break
+                if b["kind"] == "hyp" and term.op == "=>":
+                    seen_hypothesis = True
+                    term = term.args[1]
+                elif (term.op == "checked-binder" and len(term.args) == 4 and term.args[0].op == "∀"
+                      and term.args[1].args[0].op == b["name"]):
+                    term = term.args[-1].args[0]
+                else:
+                    break
+            else:
+                introduced = True
+        except Unsupported:
+            pass
+        formatted = binders if introduced and not owner.get("refutation") else ()
+        lines.extend(stated(f"**Claim [{label}]**", proof_tex(target, formula, goal_binders=formatted)))
+        return label, target, introduced
+
+    def direct_application(deductions, final):
+        visible = [d for d in deductions if evidence_steps[id(d)]["id"] not in absorbed]
+        if len(visible) != 1:
+            return None
+        item, = visible
+        step = item[3] if item[0] == "uses_data" else item
+        entry = evidence_steps[id(item)]
+        if (step[0] != "application" or step[1] != final or id(item) in specializations
+                or id(item) in folded or id(item) in summaries or entry.get("calculation")
+                or any(grouped.get(sid, sid) not in displayed for sid in
+                       (shared_sources.get(p["establishedBy"]) for p in entry["premises"]))):
+            return None
+        return id(item)
+
+    def walk(items, case_path=(), *, local=False, moving=False, cases_goal=None, direct=None):
         recent_deductions = []
         last_structures = ()
         next_in_structure_group = -1
         for index, item in enumerate(items):
             key = id(item)
+            if move_before and not moving:
+                entry = evidence_steps[key]
+                if entry.get("displayBefore") or (entry.get("sharedFact") and entry["id"] not in absorbed):
+                    continue
+                if entry["id"] in move_before:
+                    walk(move_before[entry["id"]], case_path, local=local, moving=True)
+                    recent_deductions.clear()
+            if evidence_steps and evidence_steps[key].get("combinedInto"):
+                continue
+            if absorbed and evidence_steps[key]["id"] in absorbed:
+                continue
             if key in folded or key in conversions and conversions[key] is None:
                 continue
             step = item[3] if item[0] == "uses_data" else item
             data_premises = tuple(dict.fromkeys(formula for formula, _, _ in item[2])) if step is not item else ()
             first_paragraph = len(lines)
             visible_deduction = False
-            repeatable = step[0] in {"application", "conversion", "contradiction", "infer", "stated_law"}
-            if repeatable:
-                if item in shown:
-                    continue
-                shown.add(item)
-            if data_premises and step[0] not in {"application", "infer"}:
+            if (data_premises and step[0] not in {"application", "infer"}
+                    and not (shared and step[0] == "witness")):
                 lines.extend(stated("Use the established conditions", r",\quad ".join(map(tex, data_premises))))
             chain = evidence_steps[key].get("relationChain") if evidence_steps else None
-            if chain:
+            plan = evidence_steps[key].get("calculation") if evidence_steps else None
+            contradiction = evidence_steps[key].get("contradiction") if evidence_steps else None
+            if not contradiction and evidence_steps and evidence_steps[key].get("leadsToContradiction"):
+                lines.append("The assumption now leads to a contradiction.")
+            if key == direct:
+                entry = evidence_steps[key]
+                labels = reference_labels({numbers.get(step[2], step[2])}, book)
+                citations = [f"[{label}]" for label in labels]
+                seen_facts = set()
+                for premise in entry["premises"]:
+                    source = shared_sources.get(premise["establishedBy"])
+                    if not source:
+                        continue
+                    source = grouped.get(source, source)
+                    if source not in seen_facts:
+                        seen_facts.add(source)
+                        citations.append("[\ue002" + source + "\ue003]")
+                        entry.setdefault("factReferences", []).append({"establishedBy": source, "restated": False})
+                cited = " and ".join(citations)
+                lines.append(f"By {cited}, this proves [{goal_stack[-1]}].")
+                visible_deduction = True
+            elif contradiction:
+                inputs = list(dict.fromkeys(p["formula"] for p in evidence_steps[key]["premises"]))
+                given = premise_terms(key, inputs, recent_deductions)
+                rules = reference_labels(set(contradiction["rules"]), book, calculation=True)
+                reason = compact_citations(reference_labels([contradiction["rule"]], book))
+                lead = "Under this assumption, the calculation"
+                if rules:
+                    label = book.calculation_groups.setdefault(tuple(rules),
+                        f"C{theorem_number}.{len(book.calculation_groups) + 1}")
+                    contradiction["reference"] = label
+                    lead += f" in [{label}]"
+                lines.extend(stated(lead + " would give the following contradiction",
+                                    r",\quad ".join(given) + r"\quad\Longrightarrow\quad "
+                                    + proof_tex(key, step[1]) + r"\qquad\text{(impossible by " + reason + ")}"))
+            elif plan and plan["kind"] == "witness":
+                labels = reference_labels(plan["rules"], book)
+                inputs = premise_terms(key, [p["formula"] for p in plan["inputs"]], numbered=True)
+                lines.extend(stated("Take as witness", membership(tex(step[2]), step[3])))
+                cited = " by " + compact_citations(labels) if labels else ""
+                lines.extend(stated("The required properties follow" + cited + " from", r",\quad ".join(inputs)))
+            elif plan:
+                labels = reference_labels(plan["rules"], book, calculation=plan["indexRules"])
+                reason = ("Combining these facts" if plan["kind"] == "conjunction" else "Calculating")
+                if labels:
+                    reason += " using " + compact_citations(labels)
+                inputs = premise_terms(key, [p["formula"] for p in plan["inputs"]], recent_deductions,
+                                       numbered=plan["kind"] == "conjunction")
+                conclusion = proof_tex(key, step[1])
+                if inputs:
+                    if len(conclusion) + sum(map(len, inputs)) > 185:
+                        conclusion = (r"\begin{gathered}" + r", \\ ".join(inputs)
+                                      + r" \\ \Longrightarrow\quad " + conclusion + r"\end{gathered}")
+                    else:
+                        conclusion = r",\quad ".join(inputs) + r"\quad\Longrightarrow\quad " + conclusion
+                lines.extend(stated(reason + ", we obtain", conclusion))
+                visible_deduction = True
+            elif chain:
                 parts = [tex(chain["sides"][0])]
                 for sign, side, rule in zip(chain["relations"], chain["sides"][1:], chain["rules"]):
                     citation = references({numbers.get(rule, rule)}, book)
@@ -1535,7 +1944,7 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                 lines.append(display(tex(name) + " := " + tex(value)))
             elif step[0] == "property":
                 _, result, owner = step
-                lines.append(display(tex(result) + r"\quad\text{(By the defining property of }"
+                lines.append(display(proof_tex(key, result) + r"\quad\text{(By the defining property of }"
                                      + tex(owner) + r"\text{)}"))
                 visible_deduction = True
             elif step[0] == "stated_law":
@@ -1565,26 +1974,33 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                     next_in_structure_group = index + 1
                 premises.extend(map(tex, inputs))
                 antecedent = r",\quad ".join(premises) + r"\quad\Longrightarrow\quad " if premises else ""
-                lines.append(display(antecedent + tex(result)))
+                lines.append(display(antecedent + proof_tex(key, result)))
             elif step[0] in {"data_subproof", "subproof"}:
                 recent_deductions.clear()
                 _, result, binders, final, deductions = step
                 for_data = step[0] == "data_subproof"
-                if for_data:
-                    lines.extend(stated("First we show that", tex(result)))
-                else:
-                    lines.append("**Subproof.**")
+                refutation = evidence_steps and evidence_steps[key].get("refutation")
                 closing = subproof_conversions.get(key)
+                goal = None
+                introduced = False
+                if shared:
+                    goal, target, introduced = open_goal(key, result, binders, closing)
+                    if refutation:
+                        lines.append("**Proof by contradiction.**")
+                elif for_data:
+                    lines.extend(stated("First we show that", proof_tex(key, result)))
+                else:
+                    lines.append("**Proof by contradiction.**" if refutation else "**Subproof.**")
                 with scoped_notation(binders):
                     groups = [(kind, list(items)) for kind, items in groupby(binders, key=lambda b: b["kind"])]
-                    if (for_data and [kind for kind, _ in groups] == ["var", "hyp"]
+                    if (for_data and not introduced and [kind for kind, _ in groups] == ["var", "hyp"]
                             and all(b.get("value") is None for b in binders)):
                         _, variables = groups[0]
                         _, hypotheses = groups[1]
                         fixed = r",\quad ".join(conditions(variables))
                         given = r",\quad ".join(tex(h["type"]) for h in hypotheses)
                         lines.extend(stated("For this, fix", fixed + r"\quad\text{with}\quad " + given + "."))
-                    else:
+                    elif not introduced or refutation:
                         for binder in binders:
                             if for_data and binder.get("value") is not None:
                                 if binder["kind"] != "hyp":
@@ -1593,8 +2009,13 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                                 lines.extend(stated("Assume", tex(binder["type"])))
                             else:
                                 lines.extend(stated("Fix", membership(tex(binder["name"]), binder["type"])))
-                    walk(deductions, case_path, local=True)
-                    if not deductions:
+                    last_cases = (goal and deductions and deductions[-1][0] == "cases"
+                                  and deductions[-1][1] == final)
+                    direct_step = (direct_application(deductions, final)
+                                   if goal and introduced and not closing and not refutation and not for_data else None)
+                    walk(deductions, case_path, local=True, cases_goal=id(deductions[-1]) if last_cases else None,
+                         direct=direct_step)
+                    if not deductions and not goal:
                         lines.extend(stated("The conclusion is the hypothesis", tex(final)))
                     if closing and closing[2]:
                         conversion, _, witness, child, reflexive = closing
@@ -1610,15 +2031,34 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                             lines.append("Together with the preceding equality, these identities give equality at the fixed arguments.")
                         if owners is not None:
                             owners.update((i, conversion) for i in range(first, len(lines)))
-                if not for_data:
+                if goal:
+                    goal_stack.pop()
+                    lead = ("The cases together prove" if last_cases else
+                            "This contradiction proves" if refutation else
+                            "The hypothesis gives" if not deductions else
+                            "By definition, this proves" if closing else "This proves")
+                    if not direct_step:
+                        lines.append(f"{lead} [{goal}].")
+                    finished = evidence_steps[target]
+                    displayed[finished["id"]] = len(lines) - 1, finished
+                    if owners is not None and not direct_step:
+                        owners[len(lines) - 1] = target
+                elif not for_data:
                     if closing and not closing[2]:
                         conversion, conclusion, *_ = closing
                         first = len(lines)
-                        lines.extend(stated("By definition, this establishes", tex(conclusion)))
+                        lead = "The contradiction proves the following negation" if refutation else "By definition, this establishes"
+                        lines.extend(stated(lead, tex(conclusion)))
+                        if evidence_steps:
+                            converted = evidence_steps[conversion]
+                            displayed[converted["id"]] = len(lines) - 1, converted
                         if owners is not None:
                             owners.update((i, conversion) for i in range(first, len(lines)))
                     elif not closing:
-                        lines.extend(stated("This establishes", tex(result)))
+                        if refutation:
+                            lines.extend(stated("This rules out the assumption. Thus", proof_tex(key, result)))
+                        else:
+                            lines.extend(stated("This establishes", proof_tex(key, result)))
                         visible_deduction = True
             elif step[0] == "equivalence":
                 _, _, _, directions = step
@@ -1691,20 +2131,22 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                     label = ".".join(map(str, nested_path))
                     lines.extend(stated(f"**Case {label}.**", tex(guard)))
                     walk(branch, nested_path)
-                lines.extend(stated("The cases establish", tex(result)))
-                visible_deduction = True
+                if key != cases_goal:
+                    lines.extend(stated("The cases establish", proof_tex(key, result)))
+                    visible_deduction = True
             elif step[0] == "exists":
                 _, result, premise, witness, property, branch = step
                 lines.extend(stated("From the existence hypothesis", tex(premise)))
                 lines.extend(stated("choose", membership(tex(witness["name"]), witness["type"])))
                 lines.extend(stated("such that", tex(property)))
                 walk(branch, case_path)
-                lines.extend(stated("For any such witness we have", tex(result)))
+                lines.extend(stated("For any such witness we have", proof_tex(key, result)))
                 visible_deduction = True
             elif step[0] == "witness":
                 _, result, witness, witness_type, property = step
                 lines.append(display(r"\text{Witness}\quad " + membership(tex(witness), witness_type)))
-                lines.append(display(tex(property) + r"\quad\Longrightarrow\quad " + tex(result)))
+                facts = premise_terms(key, (property, *data_premises) if shared else (property,))
+                lines.append(display(r",\quad ".join(facts) + r"\quad\Longrightarrow\quad " + proof_tex(key, result)))
             elif step[0] == "conversion":
                 _, expected, actual = step
                 actual = conversions.get(id(item), actual)
@@ -1713,16 +2155,25 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                         side, expression = summaries[key]
                         lines.extend(stated(f"By definition, the {side}-hand side is", tex(expression)))
                     else:
-                        lines.append(display(tex(expected) + r"\quad\text{(By definition)}"))
+                        lines.append(display(proof_tex(key, expected) + r"\quad\text{(By definition)}"))
                 else:
-                    before, after = tex(actual), tex(expected)
-                    if before != after and not same_bound_formula(actual, expected):
-                        lines.append(display(premise_terms(key, (actual,))[0] + r"\quad\Longrightarrow\quad " + after
-                                             + r"\quad\text{(By definition)}"))
-                        visible_deduction = True
+                    if shared and same_checked_binders(key, actual, expected):
+                        continue
+                    if not same_bound_formula(actual, expected):
+                        after = proof_tex(key, expected)
+                        plain = []
+                        before = premise_terms(key, (actual,), plain=plain)[0]
+                        # Compare the printed expressions after graph projection,
+                        # without the optional fact number decorating the premise.
+                        if (plain or [before])[0] != after:
+                            lines.append(display(before + r"\quad\Longrightarrow\quad " + after
+                                                 + r"\quad\text{(By definition)}"))
+                            visible_deduction = True
+                        elif evidence_steps:
+                            evidence_steps[key].pop("factReferences", None)
             elif step[0] == "contradiction":
                 _, result, premise = step
-                lines.append(display(premise_terms(key, (premise,))[0] + r"\quad\Longrightarrow\quad " + tex(result)
+                lines.append(display(premise_terms(key, (premise,))[0] + r"\quad\Longrightarrow\quad " + proof_tex(key, result)
                                      + r"\quad\text{(From a contradiction)}"))
                 visible_deduction = True
             else:
@@ -1736,17 +2187,23 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                     rules = (rule,)
                 refs = {numbers.get(rule, rule) for rule in rules}
                 premises = tuple(dict.fromkeys((*premises, *data_premises)))
-                labels = reference_labels(refs, book)
+                mechanical = False
+                if shared and step[0] == "infer" and len(refs) >= 3:
+                    try:
+                        mechanical = scalar_relation(checked_term(key, result))
+                    except Unsupported:
+                        pass
+                labels = reference_labels(refs, book, calculation=mechanical)
                 definitions, aliases = (local_function_names(result, step[3])
                                         if merges is not None and local and step[0] == "application"
                                         else ((), {}))
-                conclusion = tex_with_names(result, aliases)
+                conclusion = tex_with_names(result, aliases) if aliases else proof_tex(key, result)
                 if definitions:
                     named_arguments[key] = aliases
                     lines.extend(stated("Set", r",\quad ".join(definitions)))
                 antecedent = ""
                 if premises and key not in pointwise:
-                    nearby = (recent_deductions if not definitions and not data_premises
+                    nearby = (recent_deductions if not definitions and (not data_premises or shared_sources)
                               and key not in summaries and key not in rewrite_chains else ())
                     inputs = premise_terms(key, premises, nearby)
                     if (evidence_steps and evidence_steps[key].get("factReferences")
@@ -1756,7 +2213,8 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                     else:
                         antecedent = r",\quad ".join(inputs) + r"\quad\Longrightarrow\quad "
                 if labels:
-                    cited = ", ".join(f"[{label}]" for label in labels)
+                    cited = (compact_citations(labels) if merges is not None
+                             else ", ".join(f"[{label}]" for label in labels))
                     reason = f"By {cited}" if method == "By the cited result" else f"{method} using {cited}"
                     if key in pointwise:
                         if pointwise[key]:
@@ -1804,16 +2262,8 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
                 else:
                     lines.append(display(antecedent + conclusion + r"\quad\text{(" + method + ")}"))
                     visible_deduction = True
-            if repeatable:
-                rendered = tuple(lines[first_paragraph:])
-                if rendered in shown_text:
-                    del lines[first_paragraph:]
-                    if evidence_steps:
-                        evidence_steps[key].pop("factReferences", None)
-                else:
-                    shown_text.add(rendered)
             if evidence_steps and len(lines) > first_paragraph:
-                if visible_deduction and lines[-1].endswith("\n$$"):
+                if visible_deduction and (lines[-1].endswith("\n$$") or evidence_steps[key].get("goalLabel")):
                     entry = evidence_steps[key]
                     displayed[entry["id"]] = len(lines) - 1, entry
                     recent_deductions.append(entry["id"])
@@ -1822,6 +2272,73 @@ def render_graph_proof(steps, numbers, book, *, owners=None, conversions=None, m
             if owners is not None:
                 for index in range(first_paragraph, len(lines)):
                     owners.setdefault(index, id(item))
+    def finite_family(keys):
+        # A single explicit parameter with no hidden arguments fixes the
+        # domain. Never generalize from lookalike printed predicates.
+        if len(keys) < 2:
+            return None
+        predicates, values = set(), set()
+        for key in keys:
+            entry = evidence_steps[key]
+            try:
+                tree, path, _, _ = expression_source.resolve(
+                    entry["id"], entry["conclusions"][0], by_id, entry)
+                term = tree.expression(path, checked_notation.get())
+            except Unsupported:
+                return None
+            if term.op != "@" or len(term.args) != 2:
+                return None
+            head, value = term.args
+            if head.args or value.args or not value.op.isdecimal():
+                return None
+            predicates.add(head.op)
+            values.add(value.op)
+        if len(predicates) != 1 or len(values) != len(keys):
+            return None
+        predicate, = predicates
+        declaration = expression_source.declarations.get(predicate)
+        if not declaration:
+            return None
+        signature = declaration["signature"]
+        args = signature["binders"]
+        if signature["body"] != "Prop" or len(args) != 1 or not args[0]["explicit"]:
+            return None
+        var = Expr("n")
+        with scoped_notation(({"name": var.op, "type": args[0]["type"]},)):
+            body = math_expr(Expr("@", (Expr(predicate), var)))
+        return (r"\forall n\in \{" + ", ".join(sorted(values, key=lambda v: (len(v), v)))
+                + r"\},\quad " + body)
+
+    if representatives:
+        lines.append("We first collect the facts used repeatedly below.")
+        groups = {}
+        for key, rules in representatives.items():
+            groups.setdefault(rules, []).append(key)
+        for rules, keys in groups.items():
+            labels = reference_labels(rules, book)
+            if labels:
+                lines.append("By " + compact_citations(labels) + ", we obtain:")
+            else:
+                lines.append("By calculation,")
+            family = finite_family(keys)
+            if family:
+                first = evidence_steps[keys[0]]
+                first["groupedFacts"] = [evidence_steps[k]["id"] for k in keys]
+                for key in keys:
+                    entry = evidence_steps[key]
+                    grouped[entry["id"]] = first["id"]
+                    proof_tex(key, entry["conclusions"][0])
+            for key in keys[:1] if family else keys:
+                entry = evidence_steps[key]
+                lines.append(display(family or proof_tex(key, entry["conclusions"][0])))
+                displayed[entry["id"]] = len(lines) - 1, entry
+                if owners is not None:
+                    owners[len(lines) - 1] = key
+        for sid in absorbed:
+            if sid in shared_sources:
+                by_id[sid]["sharedFact"] = shared_sources[sid]
+            elif "combinedInto" not in by_id[sid]:
+                by_id[sid]["internalCalculation"] = True
     walk(steps)
     if evidence_steps:
         number_facts(lines, displayed, evidence_steps, theorem_number)
@@ -1836,9 +2353,14 @@ def number_facts(lines, displayed, entries, theorem_number):
     required = {ref["establishedBy"] for ref in uses}
     prefix = f"F{theorem_number}." if theorem_number is not None else "F"
     labels = {}
+    fact_number = 0
     for source, (index, producer) in displayed.items():
         if source in required:
-            label = prefix + str(len(labels) + 1)
+            if producer.get("goalLabel"):
+                labels[source] = producer["factLabel"] = producer["goalLabel"]
+                continue
+            fact_number += 1
+            label = prefix + str(fact_number)
             labels[source] = producer["factLabel"] = label
             lines[index] = lines[index].removesuffix("\n$$") + r"\qquad\text{[" + label + "]}\n$$"
     for ref in uses:
@@ -2267,7 +2789,19 @@ def _audited_article(row, numbers, book, fold_simp, heading, evidence, compact, 
             merges = compact_deductions(scopes, entries, origins, conversions, graph) if compact else None
             specializations = proof_specializations(graph, entries, origins, merges, book) if compact else None
             rewrite_chains = certified_rewrite_chains(graph, entries, origins) if compact else None
-            paragraphs = render_graph_proof(steps, numbers, book, owners=owners, conversions=conversions,
+            symbols = notation_book.get()
+            source = (ProofExpressions(graph, binders, symbols.declarations if symbols else {}, scopes)
+                      if graph.get("resultExpressions") else None)
+            shared = shared_closed_facts(source, scopes, entries, origins, numbers) if compact and source else None
+            before = {}
+            if shared:
+                protected = set(conversions) | set().union(*merges)
+                before = common_local_facts(source, scopes, entries, origins, shared, protected, numbers)
+                calculation_chains(scopes, entries, origins, numbers, source, checked_notation.get(), shared, protected)
+            if source:
+                mark_refutations(source, scopes, entries, origins, numbers, checked_notation.get(), compact=compact)
+            paragraphs = render_graph_proof(steps, numbers, book, owners=owners, conversions=conversions, shared=shared, move_before=before,
+                                            expression_source=source, expression_log=evidence.setdefault("proofExpressions", []),
                                             merges=merges, binders=binders, specializations=specializations,
                                             rewrite_chains=rewrite_chains, evidence_steps=entries,
                                             theorem_number=numbers[row["name"]])
@@ -2276,7 +2810,7 @@ def _audited_article(row, numbers, book, fold_simp, heading, evidence, compact, 
     links = _construction_links(graph, entries, owners, book.construction_labels) if book else {}
     for index, labels in links.items():
         paragraphs[index] += "\n\nFor the construction, see " + ", ".join(f"[{s}]" for s in labels) + "."
-    references_appendix = reference_section(book)
+    references_appendix = reference_section(book, evidence, compact=compact)
     placements = {}
     proof_offset = len(heading)
     if compact:
@@ -2303,6 +2837,13 @@ def _audited_article(row, numbers, book, fold_simp, heading, evidence, compact, 
         for reading in placements.get(proof_offset + index, ()):
             proof.append(reading)
             line += reading.count("\n") + 2
+    by_id = {e["id"]: e for e in entries.values()}
+    for entry in entries.values():
+        for sid in entry.get("groupedFacts", ()):
+            by_id[sid]["lines"] = list(entry["lines"])
+    if "proofExpressions" in evidence:
+        printed = {e["id"] for e in entries.values() if e["lines"]}
+        evidence["proofExpressions"] = [r for r in evidence["proofExpressions"] if r["step"] in printed]
     evidence.update(proofLines=[start, line - 2], scopes=scopes)
     return "\n\n".join(heading + proof + references_appendix)
 
@@ -2319,13 +2860,30 @@ def _article(row, events, numbers, *, fold_simp, book, evidence, compact):
     heading = ([f"**Construction [{construction['label']}]**"] if construction else
                [f"**Theorem {numbers[row['name']]}**" + (" " + label if label else "")])
     bs = declaration["binders"]
+    symbols = notation_book.get()
+    roots, tree = statement_roots({} if construction else row.get("premiseGraph", {}), bs,
+                                  symbols.declarations if symbols else {})
+
+    def statement_tex(binder=None):
+        surface = binder["type"] if binder else body
+        if not roots:
+            return tex(surface)
+        key = binder["id"] if binder else None
+        if key not in roots:
+            return tex(surface)
+        path = roots[key]
+        record = {"occurrence": path, "role": "hypothesis" if binder else "conclusion"}
+        if evidence is not None:
+            evidence.setdefault("statementExpressions", []).append(record)
+        return graph_formula(surface, tree, path, record)
+
     individual = set() if compact else None
     displayed = [body] + ([construction["application"]] if construction else [])
     dependent = any(b["kind"] == "hyp" and any(
         re.search(r"(?<!\w)" + re.escape(b["name"]) + r"(?!\w)", s)
         for s in [x["type"] for x in bs[i+1:]] + displayed) for i,b in enumerate(bs))
     if dependent:
-        given = [tex(b["name"]) + r"\colon " + tex(b["type"]) if b["kind"] == "hyp"
+        given = [tex(b["name"]) + r"\colon " + statement_tex(b) if b["kind"] == "hyp"
                  else r",\quad ".join(conditions([b])) for b in bs]
         hypotheses = []
     else:
@@ -2343,9 +2901,14 @@ def _article(row, events, numbers, *, fold_simp, book, evidence, compact):
             original = tex(required)
             if not _LEAK_MARK.search(original) and original != tex(body):
                 heading.extend([display(original), "Substituting the defining data gives"])
-    conclusion = tex(body)
+    conclusion = statement_tex()
     if hypotheses:
-        antecedent = r",\quad ".join(tex(b["type"]) if not split_at(unparen(b["type"]), (" => ", " <=> ", " ∨ ", " ∧ ")) else r"\bigl("+tex(b["type"])+r"\bigr)" for b in hypotheses)
+        def premise(binder):
+            value = statement_tex(binder)
+            if split_at(unparen(binder["type"]), (" => ", " <=> ", " ∨ ", " ∧ ")):
+                return r"\bigl(" + value + r"\bigr)"
+            return value
+        antecedent = r",\quad ".join(map(premise, hypotheses))
         conclusion = antecedent + r"\quad\Longrightarrow\quad " + conclusion
     heading.append(display(conclusion))
     if row.get("objectInstances") and (symbols := notation_book.get()):

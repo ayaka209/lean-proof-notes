@@ -36,10 +36,40 @@ def checked_layout(frame):
     """Recognize standard visual forms in a complete Lean-checked frame."""
     if len(frame) == 3 and not frame[0] and not frame[2] and frame[1] in _INFIX_GLYPHS:
         return "infix", _INFIX_GLYPHS[frame[1]]
+    if len(frame) == 3 and not frame[0] and not frame[2] and len(frame[1]) == 1:
+        glyph = frame[1]
+        if not glyph.isascii() and unicodedata.category(glyph) == "Sm":
+            return "infix", glyph
     if len(frame) == 2:
         left, right = frame
         if left == right and left in _DELIMITERS:
             return "delimiters", _DELIMITERS[left]
         if not left and len(right) == 1 and unicodedata.name(right, "").startswith("MODIFIER LETTER CAPITAL "):
             return "superscript", unicodedata.normalize("NFKC", right)
+    return None
+
+
+# Translate mathematical glyphs, independently of the declaration that
+# introduced the notation. Never pass macro text through as TeX.
+_BINDER_SIGNS = {"∀": r"\forall", "∃": r"\exists", "∄": r"\nexists",
+                 "∫": r"\int", "∮": r"\oint", "∑": r"\sum", "∏": r"\prod",
+                 "⋃": r"\bigcup", "⋂": r"\bigcap", "⋆": r"\star"}
+
+
+def binder_symbol(marker):
+    if not marker:
+        return None
+    base = _BINDER_SIGNS.get(marker[0])
+    if not base and unicodedata.category(marker[0]) == "Sm" and not marker[0].isascii():
+        base = marker[0]
+    if not base:
+        return None
+    suffix = marker[1:]
+    if not suffix or suffix == "!":
+        return base + suffix
+    if not all(unicodedata.decomposition(c).startswith("<super>") for c in suffix):
+        return None
+    script = unicodedata.normalize("NFKC", suffix).replace("−", "-")
+    if re.fullmatch(r"[A-Za-z0-9+-]+", script):
+        return base + r"^{\mathrm{" + script + "}}"
     return None

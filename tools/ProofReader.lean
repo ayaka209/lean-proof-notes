@@ -220,6 +220,9 @@ private structure OperatorOperand where
   position : Nat
   start : Nat
   stop : Nat
+  role : String := "argument"
+  path : Array Nat := #[]
+  via : Array String := #[]
   deriving Inhabited, BEq, ToJson, FromJson
 
 private structure CheckedOperator where
@@ -262,7 +265,7 @@ private def operatorAt (text : String) (info : Elab.TermInfo) (tag start stop : 
   let children := children.filter (fun (child, _, _) => !heads.contains child)
   unless !children.isEmpty do return none
   let operands : Array OperatorOperand := children.filterMap fun (child, first, last) =>
-    (positions.findIdx? (· == child)).map fun i => ⟨i, first, last⟩
+    (positions.findIdx? (· == child)).map (fun i => { position := i, start := first, stop := last, path := #[i] })
   unless operands.size == children.size do return none
   let before := (textRange text start operands[0]!.start).trimAscii.toString
   let after := (textRange text operands.back!.stop stop).trimAscii.toString
@@ -285,6 +288,74 @@ private def operatorAt (text : String) (info : Elab.TermInfo) (tag start stop : 
       operands.any (·.position == i)) do return none
   return some ⟨declaration.toString, " ".intercalate markers.toList, start, stop, operands,
     (← Meta.inferType expr).consumeMData.isSort, frame⟩
+
+/-- Delaborators can print an argument of a nested application, for example
+    the measure inside a filter. Keep the entire checked route to that argument. -/
+private partial def visibleArgument? (e : Expr) (pos : SubExpr.Pos) (target : Nat)
+    (arg : OperatorOperand) : Option OperatorOperand := do
+  if pos.asNat == target then return arg
+  guard (pos.depth < SubExpr.Pos.depth target)
+  let e := e.consumeMData
+  let some head := e.getAppFn.constName? | none
+  let args := e.getAppArgs
+  for i in [:args.size] do
+    let next := SubExpr.Pos.pushNaryArg args.size i pos
+    if let some found := visibleArgument? args[i]! next target
+        { arg with path := arg.path.push i, via := arg.via.push head.toString } then
+      return found
+  none
+
+/-- A binder notation prints the local variable, optional type and body in
+    separate spans. Match the body and variable to the actual lambda before
+    accepting a scope. No inference from a glyph or a declaration name. -/
+private def binderOperator? (text : String) (infos : SubExpr.PosMap Elab.Info)
+    (info : Elab.TermInfo) (tag start stop : Nat) (children : Array (Nat × Nat × Nat)) :
+    MetaM (Option CheckedOperator) := do
+  let e := info.expr.consumeMData
+  let some head := e.getAppFn.constName? | return none
+  let args := e.getAppArgs
+  unless children.size >= 2 && args.any (·.consumeMData.isLambda) do return none
+  let some (variableTag, first, last) := children[0]? | return none
+  let some (.ofTermInfo v) := infos.get? variableTag | return none
+  unless v.expr.isFVar do return none
+  let marker := (textRange text start first).trimAscii.toString
+  let symbol := ((marker.dropWhile (· == '(')).toString.dropEndWhile (· == '(')).toString.trimAscii.toString
+  unless !symbol.isEmpty && !symbol.toList.any Char.isWhitespace &&
+      !symbol.toList.head!.isAlphanum do return none
+  let positions := (Array.range args.size).map fun i => SubExpr.Pos.pushNaryArg args.size i tag
+  for i in [:args.size] do
+    let .lam _ _ body _ := args[i]!.consumeMData | continue
+    let domainPos := positions[i]!.pushBindingDomain.asNat
+    let bodyPos := positions[i]!.pushBindingBody.asNat
+    unless children.any (·.1 == bodyPos) do continue
+    let some (.ofTermInfo b) := infos.get? bodyPos | continue
+    unless (body.instantiate1 v.expr).consumeMData == b.expr.consumeMData do continue
+    let mut operands : Array OperatorOperand := #[{ position := i, start := first, stop := last,
+                                                    role := "binder", path := #[i] }]
+    for (child, a, z) in children.extract 1 children.size do
+      if child == domainPos || child == bodyPos then
+        operands := operands.push { position := i, start := a, stop := z, path := #[i],
+                                    role := if child == domainPos then "domain" else "body" }
+      else
+        let mut found := none
+        for j in [:args.size] do
+          if j != i then
+            if let some arg := visibleArgument? args[j]! positions[j]! child
+                { position := j, start := a, stop := z, path := #[j] } then
+              found := some arg
+              break
+        let some arg := found | return none
+        operands := operands.push arg
+    let parameters ← Meta.getFunInfoNArgs e.getAppFn args.size
+    unless (Array.range args.size).all (fun j => !parameters.paramInfo[j]!.isExplicit ||
+        operands.any (·.position == j)) do return none
+    let mut frame := #[marker]
+    for j in [1:operands.size] do
+      frame := frame.push (textRange text operands[j-1]!.stop operands[j]!.start).trimAscii.toString
+    frame := frame.push (textRange text operands.back!.stop stop).trimAscii.toString
+    return some ⟨head.toString, symbol, start, stop, operands,
+      (← Meta.inferType e).consumeMData.isSort, frame⟩
+  return none
 
 private def recordNotation (text : String) (start stop : Nat) (ops : Array CheckedOperator) : MetaM Unit := do
   unless ops.isEmpty do
@@ -314,7 +385,10 @@ private partial def taggedOperators (text : String) (infos : SubExpr.PosMap Elab
     let (stop, children, ops) ← taggedOperators text infos start content
     let mut ops := ops
     if let some (.ofTermInfo info) := infos.get? tag then
-      let operator ← try Meta.withLCtx' info.lctx (operatorAt text info tag start stop children) catch _ => pure none
+      let operator ← try Meta.withLCtx' info.lctx do
+        if let some op ← operatorAt text info tag start stop children then pure (some op)
+        else binderOperator? text infos info tag start stop children
+      catch _ => pure none
       if let some op := operator then
         ops := ops.push op
       recordNotation text start stop ops
@@ -904,7 +978,7 @@ private def swapsArguments (left right : Expr) : MetaM Bool := do
 
 private def isEliminationRule (env : Environment) (info : ConstantInfo) : MetaM Bool := do
   if let .recInfo _ := info then return true
-  if let .quotInfo q := info then return q.kind == .ind
+  if let .quotInfo q := info then return q.kind matches .ind
   if Lean.isAuxRecursor env info.name then return true
   return (← Meta.getMatcherInfo? info.name).isSome
 
@@ -939,7 +1013,7 @@ private def representativeConstructor? (motive branch : Expr) : MetaM (Option Na
     unless built.getAppArgs.any (locals.contains ·) do return none
     let .const name _ := built.getAppFn | return none
     match ← getConstInfo name with
-    | .quotInfo q => return if q.kind == .ctor then some name else none
+    | .quotInfo q => return if q.kind matches .ctor then some name else none
     | _ => return none
 
 private def coversRepresentatives (motive : Expr) (branches : Array Expr) : MetaM Bool := do
@@ -1140,12 +1214,44 @@ private partial def pointwiseConversion? (proof expected : Expr) (binders : Arra
   let right ← #[d, b].mapM formula
   return some <| Json.mkObj [("binders", toJson binders), ("left", toJson left), ("right", toJson right)]
 
+private def universeData : Level → Json
+  | .zero => toJson "zero"
+  | .succ u => Json.mkObj [("succ", universeData u)]
+  | .max u v => Json.mkObj [("max", Json.arr #[universeData u, universeData v])]
+  | .imax u v => Json.mkObj [("imax", Json.arr #[universeData u, universeData v])]
+  | .param n => Json.mkObj [("param", toJson n.toString)]
+  | .mvar id => Json.mkObj [("mvar", toJson id.name.toString)]
+
+private def binderMode : BinderInfo → String
+  | .default => "explicit"
+  | .implicit => "implicit"
+  | .strictImplicit => "strictImplicit"
+  | .instImplicit => "instance"
+
 private structure ProofInventory where
   signatures : Std.HashMap Name String := {}
   -- Keys include all arguments, including implicit instances and local fvar identities.
   firstUse : Std.HashMap Expr String := {}
+  -- Equal printed formulas can refer to different locals. Intern only by Expr.
+  resultIds : Std.HashMap Expr Nat := {}
+  results : Array Json := #[]
 
 mutual
+
+/-- Both ends of a checked conversion get their own expression root. -/
+private partial def resultView (type : Expr) (nodes : IO.Ref (Array Json))
+    (declarations : IO.Ref ProofInventory) : MetaM Nat := do
+  match (← declarations.get).resultIds[type]? with
+    | some key => pure key
+    | none => do
+      let views ← IO.mkRef #[]
+      graphData type "display/result" nodes views declarations
+      let key := (← declarations.get).results.size
+      let result := Json.arr (← views.get)
+      declarations.modify fun inv => { inv with
+        results := inv.results.push result
+        resultIds := inv.resultIds.insert type key }
+      pure key
 
 /-- Occurrences are paths in the checked term. Proof arguments are selected from
     the instantiated binder domains, independently of any recognized tactic. -/
@@ -1154,12 +1260,14 @@ partial def graphTerm (term : Expr) (path : String) (nodes : IO.Ref (Array Json)
   let e := term.consumeMData
   let type ← Meta.inferType e
   let target ← formula type
+  let resultId ← resultView type nodes declarations
   let emit := fun (fields : List (String × Json)) =>
-    nodes.modify (·.push (Json.mkObj ([("id", toJson path), ("result", toJson target)] ++ fields)))
+    nodes.modify (·.push (Json.mkObj ([("id", toJson path), ("result", toJson target),
+      ("resultExpression", toJson resultId)] ++ fields)))
   match e with
   | .lam n dom body bi =>
     let domain := path ++ "/domain/data"
-    let _ ← graphData dom domain nodes dataNodes declarations true
+    graphData dom domain nodes dataNodes declarations
     let name := (← getLCtx).getUnusedName n.eraseMacroScopes
     Meta.withLocalDecl name bi dom fun x => do
       emit [("kind", "lambda"), ("binder", ← mathBinder (← x.fvarId!.getDecl)), ("dataDomain", toJson domain)]
@@ -1168,9 +1276,9 @@ partial def graphTerm (term : Expr) (path : String) (nodes : IO.Ref (Array Json)
     let proofValue ← Meta.isProp dom
     let domain := path ++ "/domain/data"
     let value := path ++ "/value/data"
-    let _ ← graphData dom domain nodes dataNodes declarations true
+    graphData dom domain nodes dataNodes declarations
     if proofValue then graphTerm val (path ++ "/value") nodes dataNodes declarations
-    else discard <| graphData val value nodes dataNodes declarations true
+    else graphData val value nodes dataNodes declarations
     let name := (← getLCtx).getUnusedName n.eraseMacroScopes
     Meta.withLetDecl name dom val fun x => do
       let fields : List (String × Json) := [("kind", "let"), ("binder", ← mathBinder (← x.fvarId!.getDecl)),
@@ -1186,7 +1294,7 @@ partial def graphTerm (term : Expr) (path : String) (nodes : IO.Ref (Array Json)
       graphTerm owner (path ++ "/owner") nodes dataNodes declarations
     else
       let source := path ++ "/owner/data"
-      let _ ← graphData owner source nodes dataNodes declarations true
+      graphData owner source nodes dataNodes declarations
       let field := (Lean.getStructureInfo? (← getEnv) s).bind (·.getProjFn? i)
       let use ← match field with
         | some name => constructionUse? name owner
@@ -1277,13 +1385,15 @@ partial def graphTerm (term : Expr) (path : String) (nodes : IO.Ref (Array Json)
           let checked ← Meta.withTransparency .all (Meta.isDefEq actualType dom)
           data := ("defeq", toJson checked) :: data
           if checked then
+            let expectedId ← resultView (← Core.betaReduce dom) nodes declarations
+            data := ("expectedExpression", toJson expectedId) :: data
             if let some presentation ← try pointwiseConversion? arg dom catch _ => pure none then
               data := ("pointwiseConversion", presentation) :: data
         data := ("source", toJson source) :: ("sourceType", toJson actual) :: data
         graphTerm arg source nodes dataNodes declarations
       else
         let source := s!"{path}/{pos}/data"
-        let _ ← graphData arg source nodes dataNodes declarations true (asInstance := binder.isInstImplicit)
+        graphData arg source nodes dataNodes declarations (asInstance := binder.isInstImplicit)
         data := ("value", toJson (← formula arg)) :: ("dataSource", toJson source) :: data
       arguments := arguments.push (Json.mkObj data)
       signature := body.instantiate1 arg
@@ -1310,16 +1420,18 @@ partial def graphTerm (term : Expr) (path : String) (nodes : IO.Ref (Array Json)
         ("freeBindings", toJson (refs.fvarIds.map fun id => id.name.toString)) :: fields
     emit (fields ++ [("arguments", Json.arr arguments), ("proofSlots", toJson slots)])
 
-/-- Keep data paths to checked proof terms or local bindings. Closed leaves that
-    carry neither can be omitted below the recorded root of a data expression. -/
+/-- Keep all data dependencies. Additional display trees for inferred conclusions
+    and citation types need only explicit arguments. Never follow proofs recursively
+    from a proof's own result type back into the dependency graph. -/
 partial def graphData (term : Expr) (path : String) (nodes dataNodes : IO.Ref (Array Json))
-    (declarations : IO.Ref ProofInventory) (root : Bool) (expected : Option Expr := none)
-    (scope : Option DataScope := none) (asInstance := false) : MetaM Bool := do
+    (declarations : IO.Ref ProofInventory) (expected : Option Expr := none)
+    (scope : Option DataScope := none) (asInstance := false) : MetaM Unit := do
   let e := term.consumeMData
   let emit := fun (fields : List (String × Json)) => do
     dataNodes.modify (·.push (Json.mkObj (("id", toJson path) :: fields)))
-    return true
+  let displayOnly := path.startsWith "display/"
   if ← Meta.isProof e then
+    if displayOnly then return ← emit [("kind", "proofArgument")]
     let source := path ++ "/proof"
     let type ← Meta.inferType e
     let proposition ← formula type
@@ -1330,30 +1442,30 @@ partial def graphData (term : Expr) (path : String) (nodes dataNodes : IO.Ref (A
       let required ← formula requirement
       fields := ("expectedType", toJson required) :: fields
       if required != proposition then
-        fields := ("defeq", toJson (← Meta.withTransparency .all (Meta.isDefEq type requirement))) :: fields
+        let checked ← Meta.withTransparency .all (Meta.isDefEq type requirement)
+        fields := ("defeq", toJson checked) :: fields
+        if checked then
+          fields := ("expectedExpression", toJson (← resultView requirement nodes declarations)) :: fields
     if let some localScope := scope then
       if let some evidence ← scopedDataProof? localScope e (expected.getD type) then
         fields := ("scope", evidence) :: fields
     return ← emit fields
   let child := fun role expr requirement (instanceChild : Bool) => do
     let source := path ++ "/" ++ role
-    let present ← graphData expr source nodes dataNodes declarations false requirement scope instanceChild
-    return (role, if present then some source else none)
+    graphData expr source nodes dataNodes declarations requirement scope instanceChild
+    return (role, toJson source)
   let bodyLink := fun body binder (localScope : DataScope) => do
     let source := path ++ "/body"
     let localScope := { localScope with binders := localScope.binders.push binder }
-    let present ← graphData (body.instantiate1 binder) source nodes dataNodes declarations false none (some localScope)
-    return ("body", if present then some source else none)
+    graphData (body.instantiate1 binder) source nodes dataNodes declarations none (some localScope)
+    return ("body", toJson source)
   let getScope := do
     if let some saved := scope then return saved
     let ctx ← getLCtx
     let instances ← Meta.getLocalInstances
     return { binders := #[], printConclusion := fun type => Meta.withLCtx ctx instances (formula type) }
-  let children := fun (kind : String) (links : List (String × Option String)) (fields : List (String × Json)) => do
-    let links := links.filterMap fun (role, source) => source.map fun target => (role, toJson target)
-    if root || !links.isEmpty then
-      emit (("kind", toJson kind) :: ("children", Json.mkObj links) :: fields)
-    else pure false
+  let children := fun (kind : String) (links : List (String × Json)) (fields : List (String × Json)) => do
+    emit (("kind", toJson kind) :: ("children", Json.mkObj links) :: fields)
   match e with
   | .fvar id =>
     emit [("kind", "binding"), ("binding", toJson id.name.toString)]
@@ -1364,7 +1476,9 @@ partial def graphData (term : Expr) (path : String) (nodes dataNodes : IO.Ref (A
     Meta.withLocalDecl name bi domain fun x => do
       let binder ← mathBinder (← x.fvarId!.getDecl)
       let body ← bodyLink body x localScope
-      children (if e.isLambda then "lambda" else "forall") [domainLink, body] [("binder", binder)]
+      let fields := [("binder", binder), ("mode", toJson (binderMode bi)),
+        ("dependent", toJson (e.bindingBody!.hasLooseBVar 0)), ("isProp", toJson (← Meta.isProp e))]
+      children (if e.isLambda then "lambda" else "forall") [domainLink, body] fields
   | .letE n domain value body _ =>
     let domainLink ← child "domain" domain none false
     let valueLink ← child "value" value (some domain) false
@@ -1382,26 +1496,53 @@ partial def graphData (term : Expr) (path : String) (nodes dataNodes : IO.Ref (A
     let args := e.getAppArgs
     let mut links := #[head]
     let mut instances := #[]
+    let mut modes := #[]
     let mut extraProof := false
     for i in [:args.size] do
       let .forallE _ domain rest binder ← Meta.whnf signature | throwError "missing data application binder at {path}"
       let arg := args[i]!
+      modes := modes.push (binderMode binder)
+      if displayOnly && !binder.isExplicit then
+        signature := rest.instantiate1 arg
+        continue
       let isInstance := asInstance && binder.isInstImplicit
       let link ← child (toString i) arg (some domain) isInstance
       links := links.push link
       if isInstance then
-        if link.2.isSome then instances := instances.push link.1
+        instances := instances.push link.1
       else if asInstance && (← Meta.isProp domain) then
         extraProof := true
       signature := rest.instantiate1 arg
     let fields := if !extraProof && !instances.isEmpty then [("instanceChildren", toJson instances)] else []
-    children "application" links.toList fields
-  | .proj _ _ owner =>
+    let mut fields := fields
+    if displayOnly || path.startsWith "statement/" then
+      if let some value := e.nat? then
+        fields := ("numeral", toJson (toString value)) :: fields
+      else if !modes.contains "explicit" && !e.hasLooseBVars then
+        -- A nullary notation has no tagged operand spans. Record only a
+        -- single glyph, never a delaborated expression as an opaque token.
+        let token := (← Meta.ppExpr e).pretty
+        if token.length == 1 && !token.toList.head!.isAlphanum then
+          fields := ("atom", toJson token) :: fields
+      if let some head := fn.constName? then
+        if let some cast ← Meta.getCoeFnInfo? head then
+          if args.size >= cast.numArgs && cast.type != .coeSort then
+            fields := ("coercion", Json.mkObj [("operand", toJson cast.coercee),
+              ("arguments", toJson cast.numArgs), ("function", toJson (cast.type == .coeFun))]) :: fields
+    children "application" links.toList (("argumentModes", toJson modes) :: fields)
+  | .proj structureName index owner =>
     let owner ← child "owner" owner none asInstance
-    let fields := if asInstance && owner.2.isSome then [("instanceChildren", toJson #["owner"])] else []
-    children "projection" [owner] fields
-  | .const .. | .sort .. | .lit .. =>
-    if root then emit [("kind", "leaf")] else pure false
+    let fields := if asInstance then [("instanceChildren", toJson #["owner"])] else []
+    children "projection" [owner] (("structure", toJson structureName.toString) ::
+      ("index", toJson index) :: fields)
+  | .const name levels =>
+    emit [("kind", "constant"), ("declaration", toJson name.toString),
+      ("levels", toJson (levels.map universeData))]
+  | .sort level => emit [("kind", "sort"), ("level", universeData level)]
+  | .lit (.natVal n) =>
+    emit [("kind", "literal"), ("type", "Nat"), ("value", toJson (toString n))]
+  | .lit (.strVal s) =>
+    emit [("kind", "literal"), ("type", "String"), ("value", toJson s)]
   | _ =>
     emit [("kind", "gap"), ("reason", "unsupported data expression")]
 
@@ -1505,7 +1646,7 @@ def premiseGraph (term statement : Expr) : MetaM Json := do
   let declarations ← IO.mkRef ({} : ProofInventory)
   graphTerm term "root" nodes dataNodes declarations
   let dataStatement := "statement/data"
-  let _ ← graphData statement dataStatement nodes dataNodes declarations true
+  graphData statement dataStatement nodes dataNodes declarations
   let signatures := (← declarations.get).signatures.toList.map fun (n, ty) => (n.toString, toJson ty)
   let boundary ← statementBoundary? term statement "root"
   let conclusion ← Meta.lambdaTelescope term fun xs proof => do
@@ -1518,7 +1659,8 @@ def premiseGraph (term statement : Expr) : MetaM Json := do
       throwError "proof conclusion does not match the theorem"
     formula expected
   return Json.mkObj [("version", toJson 1), ("checksDefeq", toJson true), ("nodes", Json.arr (← nodes.get)),
-    ("checksDataProofs", toJson true), ("dataStatement", toJson dataStatement), ("dataNodes", Json.arr (← dataNodes.get)),
+    ("resultExpressions", Json.arr (← declarations.get).results),
+    ("checksDataProofs", toJson true), ("completeData", toJson true), ("dataStatement", toJson dataStatement), ("dataNodes", Json.arr (← dataNodes.get)),
     ("declarations", Json.mkObj signatures), ("conclusion", toJson conclusion), ("statementBoundary", toJson boundary)]
 
 def referenceNames (rows events : Array Json) : Array String := Id.run do
@@ -1560,9 +1702,11 @@ def referenceInfo (env docEnv : Environment) (names : Array String) (structureDo
     let doc ← declarationDoc env docEnv n
     let source ← declarationSource env docEnv n
     let eliminationRule ← isEliminationRule env info
+    let views ← IO.mkRef #[]
+    graphData info.type "display/reference" (← IO.mkRef #[]) views (← IO.mkRef {})
     let entry ← Meta.forallTelescope info.type fun xs body => do
       let binders ← statementBinders xs body structureDocs
-      return Json.mkObj [("binders", Json.arr binders), ("body", toJson (← formula body)),
+      return Json.mkObj [("expressionNodes", Json.arr (← views.get)), ("binders", Json.arr binders), ("body", toJson (← formula body)),
         ("module", toJson (modul.map Name.toString)), ("doc", toJson doc), ("source", source),
         ("eliminationRule", toJson eliminationRule)]
     out := (name, entry) :: out
@@ -1878,7 +2022,25 @@ def notationInfo (env docEnv : Environment) (rows : Array Json) (references oper
         pending := dep :: pending
     let signature ← Meta.forallTelescope info.type fun xs body => do
       let params ← statementBinders xs body false
-      return Json.mkObj [("binders", Json.arr params), ("body", toJson (← formula body)),
+      -- A one-field proposition is equivalent to the field's type by
+      -- construction and projection. Keep the actual parameter identities.
+      let mut law := Json.null
+      if record && !isCls && roots.contains name && body.isProp then
+        let ctor := Lean.getStructureCtor env name
+        if ctor.numParams == xs.size && ctor.numFields == 1 then
+          if let some proj := (Lean.getStructureInfo? env name).bind (·.getProjFn? 0) then
+            let levels := info.levelParams.map Level.param
+            let target := mkAppN (mkConst name levels) xs
+            let ctorFn := mkAppN (mkConst ctor.name levels) xs
+            let projFn := mkAppN (mkConst proj levels) xs
+            if let .forallE _ field _ _ ← Meta.inferType ctorFn then
+              if (← Meta.isProp field) && (← Meta.isDefEq (← Meta.inferType ctorFn) (← mkArrow field target)) &&
+                  (← Meta.isDefEq (← Meta.inferType projFn) (← mkArrow target field)) then
+                let views ← IO.mkRef #[]
+                graphData field "display/law" (← IO.mkRef #[]) views (← IO.mkRef {})
+                law := Json.mkObj [("constructor", toJson ctor.name.toString),
+                  ("projection", toJson proj.toString), ("nodes", Json.arr (← views.get))]
+      return Json.mkObj [("singleLaw", law), ("binders", Json.arr params), ("body", toJson (← formula body)),
         ("typeResult", toJson body.isSort), ("universeArity", toJson info.levelParams.length)]
     let functionCoercion := (← Meta.getCoeFnInfo? name).filter (·.type == .coeFun)
     let projectsFunction ← try functionProjection env info catch _ => pure false
@@ -1959,6 +2121,24 @@ private def objectInstances (env : Environment) (body : Expr) : MetaM (Array Jso
       type := rest.instantiate1 arg
   results.get
 
+/-- A theorem can state a named proposition and supply another theorem as its
+    whole proof. Expose the proposition's own binders only after Lean checks the
+    expanded statement and the cited application at those binders. -/
+private def forwardedStatement? (statement proof : Expr) : MetaM (Option (Expr × Expr × Json)) := do
+  let .const alias _ := statement.consumeMData | return none
+  let .defnInfo _ ← getConstInfo alias | return none
+  let some callee := proof.consumeMData.getAppFn.constName? | return none
+  unless (← getConstInfo callee).isTheorem do return none
+  let expanded ← Meta.whnf statement
+  unless expanded.isForall && (← Meta.isDefEq statement expanded) do return none
+  let applied ← Meta.forallTelescope expanded fun xs _ =>
+    Meta.mkLambdaFVars xs (mkAppN proof.consumeMData xs)
+  Meta.check applied
+  unless ← Meta.isDefEq (← Meta.inferType applied) statement do return none
+  return some (expanded, applied, Json.mkObj [
+    ("alias", toJson alias.toString), ("callee", toJson callee.toString),
+    ("defeq", toJson true), ("expanded", toJson (← formula expanded))])
+
 def symbolDeclarations (env : Environment) (map : FileMap) (structureDocs : Bool) : MetaM (Array Json) := do
   let mut rows := #[]
   for (n, ci) in env.constants.map₂.toList do
@@ -1966,10 +2146,12 @@ def symbolDeclarations (env : Environment) (map : FileMap) (structureDocs : Bool
     let some r ← findDeclarationRanges? n | continue
     let proof ← withOptions (fun o => (o.setBool `pp.proofs true).setBool `pp.deepTerms true) do
       pure (← Meta.ppExpr thm.value).pretty
-    let mathType ← Meta.forallTelescope thm.type fun xs body => do
+    let view ← forwardedStatement? thm.type thm.value
+    let (statement, term, expansion) := view.getD (thm.type, thm.value, Json.null)
+    let mathType ← Meta.forallTelescope statement fun xs body => do
       let binders ← statementBinders xs body structureDocs
       return Json.mkObj [("binders", Json.arr binders), ("body", toJson (← formula body))]
-    let termStep ← Meta.lambdaTelescope thm.value fun xs body => do
+    let termStep ← Meta.lambdaTelescope term fun xs body => do
       let some deduction ← applicationMethod? body | return Json.null
       let binders ← xs.mapM fun x => do mathBinder (← x.fvarId!.getDecl)
       let target ← formula (← Meta.inferType body)
@@ -1977,8 +2159,9 @@ def symbolDeclarations (env : Environment) (map : FileMap) (structureDocs : Bool
       return Json.mkObj [("before", Json.arr #[goal]), ("after", Json.arr #[]),
         ("facts", Json.arr #[deduction]), ("using", Json.arr #[]), ("syntaxKind", "term")]
     rows := rows.push <| Json.mkObj [
-      ("premiseGraph", ← premiseGraph thm.value thm.type),
-      ("objectInstances", Json.arr (← objectInstances env thm.type)),
+      ("premiseGraph", ← premiseGraph term statement),
+      ("statementExpansion", expansion),
+      ("objectInstances", Json.arr (← objectInstances env statement)),
       ("name", toJson n.toString), ("display", toJson (privateToUserName n).toString),
       ("doc", toJson (← Lean.findSimpleDocString? env n)),
       ("source", ← declarationSource env env n),
@@ -1989,6 +2172,17 @@ def symbolDeclarations (env : Environment) (map : FileMap) (structureDocs : Bool
       ("uses", toJson ((thm.value.getUsedConstants.qsort Name.lt).map Name.toString)),
       ("axioms", toJson ((← collectAxioms n).map Name.toString))]
   return rows
+
+-- Traverse the parser snapshots directly. Older Lean releases do not expose
+-- the command fold, but both versions provide the elaborator's info trees.
+private partial def commandInfoTrees (cmd : Language.Lean.CommandParsedSnapshot)
+    (trees : Array InfoTree := #[]) : Array InfoTree :=
+  let trees := match cmd.elabSnap.infoTreeSnap.get.infoTree? with
+    | some tree => trees.push tree
+    | none => trees
+  match cmd.nextCmdSnap? with
+  | none => trees
+  | some next => commandInfoTrees next.get trees
 
 unsafe def extract (file moduleName output : String) (focus := "") (symbols := false)
     (structureDocs := false) : IO Unit := do
@@ -2004,18 +2198,23 @@ unsafe def extract (file moduleName output : String) (focus := "") (symbols := f
   if hasErrors then throw <| IO.userError "Lean rejected the source file"
   let some state := Language.Lean.waitForFinalCmdState? snap | throw <| IO.userError "missing final state"
   let env := state.env.setExporting false
-  let trees := Language.Lean.foldCmdSnaps? snap #[] fun acc cmd =>
-    match cmd.elabSnap.infoTreeSnap.get.infoTree? with
-    | some tree => acc.push tree
-    | none => acc
+  let some header := snap.result?.bind (fun s => s.processedSnap.get.result?)
+    | throw <| IO.userError "missing processed header"
+  let trees := commandInfoTrees header.firstCmdSnap.get
   if symbols then
     -- Docs and editor ranges of dependency modules can live in the server layer.
     let docs ← try importModules (level := .server) env.imports opts catch _ => pure env
     let notations ← IO.mkRef ({} : NotationIndex)
-    let core : Core.Context := { fileName := file, fileMap := ictx.fileMap }
+    -- The graph includes every argument and universe in the module.
+    -- Budget the extraction pass separately from checking the user's source.
+    let core : Core.Context := {
+      fileName := file
+      fileMap := ictx.fileMap
+      options := opts.set `maxHeartbeats (800000 : Nat)
+      maxHeartbeats := 800000 * 1000 }
     let (rows, _) ← (captureNotation notations (symbolDeclarations env ictx.fileMap structureDocs)).toIO core { env }
     let events ← IO.mkRef #[]
-    for tree in trees.getD #[] do symbolSteps tree none events (collectAnchors tree ictx.fileMap {}) notations
+    for tree in trees do symbolSteps tree none events (collectAnchors tree ictx.fileMap {}) notations
     let events ← events.get
     let names := referenceNames rows events
     let (refs, _) ← (captureNotation notations (referenceInfo env docs names structureDocs)).toIO core { env }
@@ -2049,7 +2248,7 @@ unsafe def extract (file moduleName output : String) (focus := "") (symbols := f
     return
   let (decls, _, _) ← (declarations env).toIO { fileName := file, fileMap := ictx.fileMap } { env }
   let events ← IO.mkRef ({} : Events)
-  for tree in trees.getD #[] do walk tree none events focus (collectAnchors tree ictx.fileMap {})
+  for tree in trees do walk tree none events focus (collectAnchors tree ictx.fileMap {})
   let data := Json.mkObj [("module", toJson moduleName), ("lean", toJson Lean.versionString),
     ("declarations", toJson decls), ("events", toJson (← events.get))]
   IO.FS.writeFile output data.compress

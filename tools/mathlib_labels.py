@@ -8,6 +8,7 @@ import re
 from urllib.parse import quote
 
 from type_names import documented_type_name
+from semantic_notation import readings
 
 
 def short_doc(doc):
@@ -26,6 +27,7 @@ def build_map(ir):
             "label": short_doc(entry["doc"]),
             "body": entry["body"],
             "binders": entry["binders"],
+            "expressionNodes": entry.get("expressionNodes", ()),
             "module": entry["module"],
             "source": entry.get("source"),
             "eliminationRule": entry.get("eliminationRule", False),
@@ -236,15 +238,23 @@ class SymbolBook:
         counts = Counter(names.values())
         self.source_names = {name: label for name, label in names.items() if counts[label] == 1}
         roles = documented_roles(declarations, self.structures)
+        self.frames, self.symbols, labels = readings(declarations, source_words)
+        for key, label in labels.items():
+            if key not in roles or roles[key][0] in {"function", "set", "type"}:
+                roles[key] = label, "property" if declarations[key]["signature"]["body"] == "Prop" else "object"
         counts = Counter(label for name, (label, _) in roles.items() if name not in self.source_names)
         counts.update(self.source_names.values())
         self.documented_roles = {name: role for name, role in roles.items() if counts[role[0]] == 1}
+        self.descriptive = {name for name, label in labels.items()
+                            if self.documented_roles.get(name, (None,))[0] == label}
 
     def lookup(self, printed):
         name = printed if printed in self.declarations else self.short_names.get(printed)
         return name, self.declarations.get(name)
 
     def marker(self, name, entry):
+        if name in self.symbols:
+            return self.used.setdefault(name, self.symbols[name])
         role = self.documented_roles.get(name)
         if label := self.source_names.get(name) or (role[0] if role else None):
             return self.used.setdefault(name, r"\operatorname{" + label.replace(" ", r"\,") + "}")
@@ -278,8 +288,15 @@ class ReferenceBook:
         self.used = {}
         self.published = {} if published is None else published
         self.construction_labels = {}
+        self.calculation_only = set()
+        self.calculation_groups = {}
+        self.standalone = set()
 
-    def marker(self, name):
+    def marker(self, name, *, calculation=False):
+        if calculation:
+            self.calculation_only.add(name)
+        else:
+            self.standalone.add(name)
         if name not in self.mapping and name not in self.signatures:
             return None
         if name not in self.used:

@@ -90,6 +90,8 @@ def graph_gaps(graph):
     gaps = []
     visited = set()
     visited_data = set()
+    complete = graph.get("completeData") is True
+    modes = {"explicit", "implicit", "strictImplicit", "instance"}
     data_children = {"application": {"fn"}, "projection": {"owner"}, "lambda": {"domain", "body"},
                      "forall": {"domain", "body"}, "let": {"domain", "value", "body"}}
 
@@ -128,8 +130,33 @@ def graph_gaps(graph):
         elif kind == "binding":
             if node.get("binding") not in scope:
                 gap(path, "data binding outside this scope: " + str(node.get("binding")))
+        elif kind == "constant":
+            if not node.get("declaration") or not isinstance(node.get("levels"), list):
+                gap(path, "missing constant declaration or universe arguments")
+        elif kind == "sort":
+            if node.get("level") is None:
+                gap(path, "missing universe level")
+        elif kind == "literal":
+            value = node.get("value")
+            if (not isinstance(value, str) or node.get("type") not in ("Nat", "String")
+                    or node["type"] == "Nat" and not value.isdecimal()):
+                gap(path, "invalid literal")
         elif kind in data_children:
             links = node.get("children", {})
+            if complete:
+                required = data_children[kind]
+                if kind == "application":
+                    args = node.get("argumentModes", [])
+                    if not args or not all(mode in modes for mode in args):
+                        gap(path, "missing or invalid application argument modes")
+                    required = required | {str(i) for i in range(len(args))}
+                elif kind == "projection":
+                    if not node.get("structure") or type(node.get("index")) is not int or node["index"] < 0:
+                        gap(path, "missing projection identity")
+                elif kind in {"lambda", "forall"} and node.get("mode") not in modes:
+                    gap(path, "missing binder mode")
+                if set(links) != required:
+                    gap(path, "incomplete data expression children")
             instances = node.get("instanceChildren", ())
             if len(set(instances)) != len(instances) or any(role not in links for role in instances):
                 gap(path, "instance dependencies disagree with data children")
@@ -142,7 +169,7 @@ def graph_gaps(graph):
                     data_edge(source, f"{path}/{role}", scope | {binding}, (*data_binders, binding))
                 else:
                     data_edge(source, f"{path}/{role}", scope, data_binders)
-        elif kind != "leaf":
+        elif complete or kind != "leaf":
             gap(path, node.get("reason", "unsupported data occurrence"))
 
     def visit(path, scope):

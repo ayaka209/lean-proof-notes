@@ -68,6 +68,8 @@ class CheckedOperator:
     type_application: bool
     frame: tuple
     alternatives: tuple = ()
+    roles: tuple = ()
+    routes: tuple = ()
 
     def map_ranges(self, remap):
         start, stop = remap(self.start, self.stop)
@@ -106,11 +108,36 @@ def _operator_frame(surface, record):
     return tuple(frame)
 
 
+def valid_scope(op, args):
+    # A split lambda has exactly one body. Its fragments belong to the same
+    # argument, even if another operand is printed between the name and body.
+    if (len(op.frame) != len(args) + 1 or op.roles[0] != "binder"
+            or op.roles.count("binder") != 1 or op.roles.count("body") != 1
+            or op.roles.count("domain") > 1 or "domain" in op.roles and op.roles[1] != "domain"):
+        return False
+    for i, ((path, via), role) in enumerate(zip(op.routes, op.roles)):
+        if (not path or path[0] != args[i]["position"] or len(path) != len(via) + 1
+                or any(type(n) is not int or n < 0 for n in path)
+                or any(not isinstance(n, str) or not n for n in via)
+                or role not in {"binder", "body", "domain", "argument"}
+                or i and op.operands[i - 1][1] > op.operands[i][0]):
+            return False
+        if role != "argument" and path != (args[0]["position"],):
+            return False
+        if role == "argument" and path[0] == args[0]["position"]:
+            return False
+    return True
+
+
 class CheckedNotation:
     """Use Lean's spans only in the complete corresponding formula."""
 
     def __init__(self, formulas):
         self.formulas = {}
+        # A template supplies typography only. The statement graph supplies
+        # all operands and their binding identities. Never guess among frames.
+        self.layouts = {}
+        self.invalid = set()
         for surface, records in formulas.items():
             tokens, positions = _notation_view(surface)
             if not positions:
@@ -121,16 +148,34 @@ class CheckedNotation:
             for record in records:
                 if not record["operands"]:
                     continue
-                operands = tuple((arg["start"], arg["stop"]) for arg in
-                                 sorted(record["operands"], key=lambda arg: arg["position"]))
+                args = record["operands"]
+                roles = tuple(a.get("role", "argument") for a in args)
+                scoped = any(role != "argument" for role in roles)
+                if not scoped:
+                    args = sorted(args, key=lambda a: a["position"])
+                operands = tuple((a["start"], a["stop"]) for a in args)
+                routes = tuple((tuple(a.get("path", [a["position"]])), tuple(a.get("via", ()))) for a in args)
                 operator = CheckedOperator(record["declaration"], record["start"], record["stop"], operands,
-                                           record["typeApplication"], _operator_frame(surface, record))
+                                           record["typeApplication"], _operator_frame(surface, record),
+                                           roles=roles if scoped else (), routes=routes if scoped else ())
+                if (scoped and not valid_scope(operator, args)
+                        or not scoped and any(route != ((a["position"],), ()) for a, route in zip(args, routes))):
+                    self.invalid.add(operator.declaration)
+                    indexed[normalize(operator.start, operator.stop)] = None
+                    continue
                 operator = operator.map_ranges(normalize)
                 extent = operator.start, operator.stop
                 if not all(operator.start <= a < b <= operator.stop and (a, b) != extent
                            for a, b in operator.operands):
                     indexed[extent] = None
+                    self.invalid.add(operator.declaration)
                     continue
+                order = {span: i for i, span in enumerate(sorted(operator.operands))}
+                if len(order) == len(operator.operands):
+                    template = replace(operator, start=0, stop=len(order),
+                                       operands=tuple((order[s], order[s] + 1) for s in operator.operands),
+                                       routes=routes)
+                    self.layouts.setdefault(operator.declaration, set()).add(template)
                 previous = indexed.setdefault(extent, operator)
                 if previous != operator and previous is not None:
                     indexed[extent] = common_operator(previous, operator)
@@ -174,6 +219,11 @@ def _math_tokens(text, checked):
 def _checked_expression(operator, operand):
     name, frame = operator.declaration, operator.frame
     values = tuple(operand(a, b) for a, b in operator.operands)
+    if operator.roles:
+        if values[0].args or not NAME.fullmatch(values[0].op):
+            raise Unsupported("invalid checked binder variable")
+        return Expr("checked-binder", (Expr(name), *(node(role, value)
+                    for role, value in zip(operator.roles, values))), frame)
     if name in FUNCTIONS and len(values) == FUNCTIONS[name][0]:
         return node(name, *values)
     # Reuse the conventional layout of a complete checked frame. The native
@@ -198,6 +248,8 @@ def _checked_expression(operator, operand):
 
 def common_operator(left, right):
     """Accept multiple declarations only for the same conventional layout."""
+    if left.roles or right.roles:
+        return None
     if (left.operands, left.frame, left.type_application) != (
             right.operands, right.frame, right.type_application):
         return None

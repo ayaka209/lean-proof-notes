@@ -1,5 +1,21 @@
 # From Lean terms to mathematical arguments
 
+## Proof fidelity
+
+1. Keep the full checked dependency graph in the IR, including evidence inside data. Record omissions in the presentation layer only.
+2. Preserve the original proof route. Full detail is the default. Compact detail may contract steps on that route. Never substitute an alternative argument, even if Lean accepts it.
+3. Respect scope. Share only identical checked deductions with the same ordered dependencies and bindings available at the destination. Discharge assumptions inside their own blocks.
+4. Make exposition configurable. A previous theorem can be cited directly when the checked proof invokes it. Similar statements do not license replacement.
+5. Keep every contraction traceable to the original steps, inputs and conclusion. When evidence is insufficient, retain the steps or report a gap.
+
+### Auditing a rewrite
+
+Start at the displayed conclusion and follow its original incoming edges. A contraction must have the same external premises and preserve the order of dependent steps. Compare proof identities as well as result expressions. Two proofs of the same proposition can use different arguments, even when their typeset lines coincide. Missing identities prevent sharing.
+
+For sibling branches, check each free binding at the proposed destination and check the projected block again after moving a prefix. A proof of a negation ends when the local assumption leads to falsity. If a later theorem takes that negation and another premise to derive a result, show that application separately, even when it is the only use of the negation.
+
+Use `--proof-detail full` to inspect the route and `--proof-detail compact` to request contractions. Use `--evidence` to inspect the source occurrences and premise edges. These checks constrain presentation. They do not certify every sentence of the manuscript.
+
 ## What has to survive compilation?
 
 Suppose $d$ divides both $n+m$ and $m$. A reader can subtract the second multiple from the first, then use $(n+m)-m=n$. A proof that simply prints $d \mid n$ hides which two facts were used and where the arithmetic conversion occurred.

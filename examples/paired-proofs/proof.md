@@ -84,89 +84,67 @@ By [L7], we obtain:
 
 **Referenced results**
 
-**[L1]**
+Common assumptions for [L1], [L2], [L7]
 
 ```math
 m,n\in \mathbb N
 ```
+
+**[L1]** · `Init.Data.Nat.Gcd`, line 92
 
 ```math
 \gcd\left(m,n\right) \mid m
 ```
 
-Lean source · `Init.Data.Nat.Gcd`, line 92.
-
-**[L2]**
-
-```math
-m,n\in \mathbb N
-```
+**[L2]** · `Init.Data.Nat.Gcd`, line 94
 
 ```math
 \gcd\left(m,n\right) \mid n
 ```
 
-Lean source · `Init.Data.Nat.Gcd`, line 94.
-
-**[L3]**
-
-```math
-k,m,n\in \mathbb N
-```
-
-```math
-k \mid m,\quad k \mid n\quad\Longrightarrow\quad k \mid \left(m - n\right)
-```
-
-Lean source · `Init.Data.Nat.Dvd`, line 128.
-
-**[L4]**
-
-```math
-n,m\in \mathbb N
-```
-
-```math
-n + m - m = n
-```
-
-Lean source · `Init.Data.Nat.Basic`, line 998.
-
-**[L5]**
-
-```math
-k,m,n\in \mathbb N
-```
-
-```math
-k \mid m,\quad k \mid n\quad\Longrightarrow\quad k \mid \gcd\left(m,n\right)
-```
-
-Lean source · `Init.Data.Nat.Gcd`, line 100.
-
-**[L6]**
-
-```math
-a,b,c\in \mathbb N
-```
-
-```math
-a \mid b,\quad a \mid c\quad\Longrightarrow\quad a \mid \left(b + c\right)
-```
-
-Lean source · `Init.Data.Nat.Dvd`, line 49.
-
-**[L7]**
-
-```math
-m,n\in \mathbb N
-```
+**[L7]** · `Init.Data.Nat.Dvd`, line 76
 
 ```math
 m \mid n,\quad n \mid m\quad\Longrightarrow\quad m = n
 ```
 
-Lean source · `Init.Data.Nat.Dvd`, line 76.
+Common assumptions for [L3], [L5]
+
+```math
+k,m,n\in \mathbb N
+```
+
+**[L3]** · `Init.Data.Nat.Dvd`, line 128
+
+```math
+k \mid m,\quad k \mid n\quad\Longrightarrow\quad k \mid \left(m - n\right)
+```
+
+**[L5]** · `Init.Data.Nat.Gcd`, line 100
+
+```math
+k \mid m,\quad k \mid n\quad\Longrightarrow\quad k \mid \gcd\left(m,n\right)
+```
+
+```math
+n,m\in \mathbb N
+```
+
+**[L4]** · `Init.Data.Nat.Basic`, line 998
+
+```math
+n + m - m = n
+```
+
+```math
+a,b,c\in \mathbb N
+```
+
+**[L6]** · `Init.Data.Nat.Dvd`, line 49
+
+```math
+a \mid b,\quad a \mid c\quad\Longrightarrow\quad a \mid \left(b + c\right)
+```
 
 **Theorem 2**
 
@@ -200,26 +178,22 @@ By substitution using [L9], we obtain:
 
 **Referenced results**
 
-**[L8]**
-
 ```math
 m,n,k\in \mathbb N
 ```
+
+**[L8]** · `Init.Data.Nat.Gcd`, line 239
 
 ```math
 \gcd\left(m,n + k \, m\right) = \gcd\left(m,n\right)
 ```
 
-Lean source · `Init.Data.Nat.Gcd`, line 239.
-
-**[L9]**
-
 ```math
 M\text{ is a set with multiplication and a multiplicative identity},\quad a\in M
 ```
 
+**[L9]** · `Mathlib.Algebra.Group.Monoid`, line 91
+
 ```math
 1 \, a = a
 ```
-
-Lean source · `Mathlib.Algebra.Group.Monoid`, line 91.

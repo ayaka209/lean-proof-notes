@@ -90,7 +90,7 @@ def body_deductions(graph, fold_simp, normalized=(), *, natural_induction=False,
         steps.append(step)
         if origins is not None:
             # Keep the tuple alive so discarded candidate steps cannot reuse its identity.
-            origins[id(step)] = (step, (at, *related))
+            origins[id(step)] = (step, tuple(dict.fromkeys((at, *related))))
 
     def structure_sources(node, scope):
         """Follow the actual owner of a checked law to stated structure assumptions."""
@@ -184,6 +184,13 @@ def body_deductions(graph, fold_simp, normalized=(), *, natural_induction=False,
                 premises[premise] = None
                 occurrences.extend((at, source))
                 return
+            # Keep the full let expression in the checked graph. A dead local
+            # definition contributes no premises to the displayed deduction.
+            if node["kind"] == "let" and node["binder"]["id"] not in used_bindings:
+                # Old sparse graphs could omit a closed body entirely.
+                if body := node["children"].get("body"):
+                    follow(body, local)
+                return
             for role, child in node.get("children", {}).items():
                 follow(child, (*local, node["binder"]) if role == "body" else local)
 
@@ -202,14 +209,22 @@ def body_deductions(graph, fold_simp, normalized=(), *, natural_induction=False,
     def attach_data(steps, premises, paths):
         if premises:
             step = steps[-1]
-            wrapped = ("uses_data", step[1], premises, step)
+            # A projection can return an existing step (for example a witness).
+            # Different layers may then attach data obligations to the same
+            # deduction. Keep binding identity and all distinct graph paths.
+            core = step
+            if step[0] == "uses_data":
+                core = step[3]
+                premises = tuple(dict.fromkeys((*step[2], *premises)))
+            wrapped = ("uses_data", step[1], premises, core)
             steps[-1] = wrapped
             if origins is not None:
-                origins[id(wrapped)] = (wrapped, (*origins[id(step)][1], *paths))
+                related = tuple(dict.fromkeys((*origins[id(step)][1], *paths)))
+                origins[id(wrapped)] = (wrapped, related)
 
     def certificate(paths, scope, deductions):
         premises, rules = {}, {}
-        data_paths = []
+        certificate_paths = []
 
         def trace(at, local):
             node = nodes.get(at, {})
@@ -223,17 +238,20 @@ def body_deductions(graph, fold_simp, normalized=(), *, natural_induction=False,
             elif kind == "application":
                 if not local and structure_sources(node, scope):
                     premises[consume(at, scope, deductions)] = None
-                    data_paths.append(at)
+                    certificate_paths.append(at)
                     return
                 inputs, related = require_data(data_arguments(node), scope, deductions)
                 premises.update(dict.fromkeys(formula for formula, _, _ in inputs))
-                data_paths.extend(related)
+                certificate_paths.extend(related)
                 if name := node.get("callee"):
                     if name not in _CERTIFICATE_NODES and not (
                         node.get("conjunctionElimination") or node.get("transport") or node.get("transportConclusion")
                         or node.get("constructorContradiction")
                     ):
+                        # A rule name can label several distinct applications
+                        # underneath a congruence or a transitivity proof.
                         rules[name] = None
+                        certificate_paths.append(at)
                 elif name := node.get("binding"):
                     if name not in local:
                         if name not in scope:
@@ -262,7 +280,7 @@ def body_deductions(graph, fold_simp, normalized=(), *, natural_induction=False,
                     premises[equation] = None
                     continue
             trace(at, set())
-        return tuple(premises), tuple(rules), tuple(data_paths)
+        return tuple(premises), tuple(rules), tuple(certificate_paths)
 
     def consume(at, scope, steps):
         actual = visit(at, scope, steps)
@@ -504,23 +522,25 @@ def body_deductions(graph, fold_simp, normalized=(), *, natural_induction=False,
                 if not fold_simp:
                     break
             equations = tuple(nodes[e]["result"] for e in certificates)
-            premises, rules, data_paths = certificate(certificates, scope, steps)
+            premises, rules, certificate_paths = certificate(certificates, scope, steps)
             if tail is not None and fold_simp and nodes[tail].get("callee") in _REFLEXIVITY:
                 data_roots.extend(data_arguments(nodes[tail]))
             required, related_data = require_data(data_roots, scope, steps)
             required_formulas = tuple(formula for formula, _, _ in required)
+            # Link the inner calls to the step that actually cites them.
+            folded_paths = certificate_paths if fold_simp else ()
             if tail is None or fold_simp and nodes[tail].get("callee") in _REFLEXIVITY:
                 if not fold_simp:
-                    emit(steps, certificates[0], ("infer", equations[0], premises, rules, "By rewriting"))
+                    emit(steps, certificates[0], ("infer", equations[0], premises, rules, "By rewriting"), *certificate_paths)
                 related = certificates + ([tail] if tail is not None else [])
                 emit(steps, at, ("infer", prefix, (*(premises if fold_simp else equations), *required_formulas),
-                                 rules if fold_simp else (), "By simplification"), *related, *data_paths, *related_data)
+                                 rules if fold_simp else (), "By simplification"), *related, *folded_paths, *related_data)
             else:
                 rewritten = consume(tail, scope, steps)
                 if not fold_simp:
-                    emit(steps, certificates[0], ("infer", equations[0], premises, rules, "By rewriting"))
+                    emit(steps, certificates[0], ("infer", equations[0], premises, rules, "By rewriting"), *certificate_paths)
                 emit(steps, at, ("infer", prefix, (rewritten, *(premises if fold_simp else equations), *required_formulas),
-                                 rules if fold_simp else (), "By substitution"), *certificates, *data_paths, *related_data)
+                                 rules if fold_simp else (), "By substitution"), *certificates, *folded_paths, *related_data)
             apply_remaining(at, result, prefix, args[node["calleeArity"]:], scope, steps)
         elif name in _REFLEXIVITY:
             emit(steps, at, ("infer", result, (), (), "By reflexivity"))

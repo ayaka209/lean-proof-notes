@@ -14,17 +14,15 @@ By [L1], the conclusion follows.
 
 **Referenced results**
 
-**[L1]**
-
 ```math
 n,m,k\in \mathbb N
 ```
 
+**[L1]** · `Init.Prelude`, line 2086
+
 ```math
 n < m,\quad m \le k\quad\Longrightarrow\quad n < k
 ```
-
-Lean source · `Init.Prelude`, line 2086.
 
 **Theorem 2**
 
@@ -76,14 +74,12 @@ By [L2], we obtain:
 
 **Referenced results**
 
-**[L2]**
-
 ```math
 a,b\in \mathbb N
 ```
 
+**[L2]** · `Init.Data.Nat.Basic`, line 357
+
 ```math
 a < b\quad\Longrightarrow\quad a \ne b
 ```
-
-Lean source · `Init.Data.Nat.Basic`, line 357.
